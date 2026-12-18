@@ -1,0 +1,205 @@
+package com.bilicache.app.data.api
+
+import kotlinx.coroutines.test.runTest
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+class BiliApiClientTest {
+
+    private lateinit var server: MockWebServer
+    private lateinit var client: BiliApiClient
+
+    private val navResponseBody = """
+        {
+          "code": 0,
+          "data": {
+            "isLogin": true,
+            "uname": "Tester",
+            "mid": 12345,
+            "wbi_img": {
+              "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+              "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+            }
+          }
+        }
+    """.trimIndent()
+
+    @Before
+    fun setUp() {
+        server = MockWebServer()
+        server.start()
+        val baseUrl = server.url("/").toString().trimEnd('/')
+        client = BiliApiClient(
+            httpClient = OkHttpClient(),
+            cookieProvider = { "SESSDATA=test_sess; buvid3=test_b3; buvid4=test_b4" },
+            cookieUpdater = { _, _ -> },
+            apiBaseUrl = baseUrl,
+            passportBaseUrl = baseUrl,
+            commentBaseUrl = baseUrl,
+            webBaseUrl = baseUrl
+        )
+    }
+
+    @After
+    fun tearDown() {
+        server.shutdown()
+    }
+
+    @Test
+    fun `fetchMainComments parses replies top reply emotes pictures and cursor`() = runTest {
+        server.enqueue(MockResponse().setBody(navResponseBody))
+        server.enqueue(
+            MockResponse().setBody(
+                """
+                {
+                  "code": 0,
+                  "data": {
+                    "cursor": {
+                      "all_count": 420,
+                      "is_end": false,
+                      "pagination_reply": { "next_offset": "{\"type\":1}" }
+                    },
+                    "upper": { "mid": 999 },
+                    "top": {
+                      "upper": {
+                        "rpid": 1001,
+                        "oid": 888,
+                        "root": 0,
+                        "parent": 0,
+                        "rcount": 2,
+                        "like": 999,
+                        "ctime": 1700000000,
+                        "member": {
+                          "mid": "999",
+                          "uname": "UP主本人",
+                          "avatar": "http://i0.hdslb.com/face.jpg",
+                          "level_info": { "current_level": 6 },
+                          "is_senior_member": 1,
+                          "vip": { "vipType": 2, "label": { "text": "年度大会员" } },
+                          "pendant": { "image": "https://i0.hdslb.com/pendant.png" },
+                          "fans_detail": { "medal_name": "铁粉", "level": 18, "medal_color": 16478873 }
+                        },
+                        "content": {
+                          "message": "置顶评论 00:30 [doge]",
+                          "emote": {
+                            "[doge]": { "text": "[doge]", "url": "https://i0.hdslb.com/doge.png", "size": 1 }
+                          },
+                          "pictures": [
+                            { "img_src": "https://i0.hdslb.com/pic1.jpg", "img_width": 800, "img_height": 600 }
+                          ]
+                        },
+                        "reply_control": { "location": "IP属地：上海", "is_up_top": true },
+                        "up_action": { "like": true, "reply": false }
+                      }
+                    },
+                    "replies": []
+                  }
+                }
+                """.trimIndent()
+            )
+        )
+
+        val page = client.fetchMainComments(oid = 888L, mode = 3, nextOffset = "")
+        assertEquals(420, page.allCount)
+        assertEquals("{\"type\":1}", page.nextOffset)
+        assertEquals(1, page.topReplies.size)
+
+        val top = page.topReplies.first()
+        assertEquals(1001L, top.rpid)
+        assertTrue(top.isTop)
+        assertTrue(top.isUpOwner)
+        assertTrue(top.isUpLiked)
+        assertEquals("https://i0.hdslb.com/face.jpg", top.avatarUrl)
+        assertEquals("IP属地：上海", top.location)
+        assertEquals("铁粉", top.fanMedalName)
+        assertEquals(1, top.emotes.size)
+        assertEquals(1, top.pictures.size)
+    }
+
+    @Test
+    fun `getPlayUrl prefers AVC dash video stream at requested quality`() = runTest {
+        server.enqueue(MockResponse().setBody(navResponseBody))
+        server.enqueue(
+            MockResponse().setBody(
+                """
+                {
+                  "code": 0,
+                  "data": {
+                    "support_formats": [
+                      { "quality": 80, "new_description": "1080P 高清", "display_desc": "1080P" },
+                      { "quality": 64, "new_description": "720P 高清", "display_desc": "720P" }
+                    ],
+                    "dash": {
+                      "video": [
+                        { "id": 80, "codecid": 12, "baseUrl": "https://cdn.example/hevc_1080.m4s" },
+                        { "id": 80, "codecid": 7, "baseUrl": "https://cdn.example/avc_1080.m4s" }
+                      ],
+                      "audio": [
+                        { "id": 30216, "bandwidth": 64000, "baseUrl": "https://cdn.example/audio_low.m4s" },
+                        { "id": 30280, "bandwidth": 192000, "baseUrl": "https://cdn.example/audio_high.m4s" }
+                      ]
+                    }
+                  }
+                }
+                """.trimIndent()
+            )
+        )
+
+        val stream = client.getPlayUrl(bvid = "BV1GJ411x7h7", cid = 123L, preferredQuality = 80)
+        assertTrue(stream.isDash)
+        assertEquals(80, stream.quality)
+        assertEquals("1080P 高清", stream.qualityDesc)
+        assertEquals("https://cdn.example/avc_1080.m4s", stream.videoUrl)
+        assertEquals("https://cdn.example/audio_high.m4s", stream.audioUrl)
+    }
+
+    @Test
+    fun `fetchSubReplies parses nested replies and page count`() = runTest {
+        server.enqueue(
+            MockResponse().setBody(
+                """
+                {
+                  "code": 0,
+                  "data": {
+                    "upper": { "mid": 777 },
+                    "page": { "num": 1, "size": 20, "count": 42 },
+                    "replies": [
+                      {
+                        "rpid": 2001,
+                        "oid": 888,
+                        "root": 1001,
+                        "parent": 1001,
+                        "rcount": 0,
+                        "like": 15,
+                        "ctime": 1700001000,
+                        "member": {
+                          "mid": "777",
+                          "uname": "热心网友",
+                          "avatar": "https://i0.hdslb.com/u2.jpg",
+                          "level_info": { "current_level": 5 },
+                          "vip": { "vipType": 0 }
+                        },
+                        "content": { "message": "楼中楼回复测试" },
+                        "reply_control": { "location": "IP属地：北京" },
+                        "up_action": { "like": false }
+                      }
+                    ]
+                  }
+                }
+                """.trimIndent()
+            )
+        )
+
+        val page = client.fetchSubReplies(oid = 888L, rootRpid = 1001L, page = 1)
+        assertEquals(42, page.totalCount)
+        assertEquals(1, page.replies.size)
+        assertEquals(2001L, page.replies.first().rpid)
+        assertTrue(page.replies.first().isUpOwner)
+    }
+}

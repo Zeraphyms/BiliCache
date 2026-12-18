@@ -1,0 +1,26 @@
+# Gradle & Android build outputs
+.gradle/
+build/
+app/build/
+captures/
+.cxx/
+.externalNativeBuild/
+
+# Local machine configuration
+local.properties
+
+# IDE files
+.idea/
+*.iml
+*.ipr
+*.iws
+.DS_Store
+Thumbs.db
+
+# Compiled APK binaries (distributed via GitHub Releases)
+*.apk
+*.aab
+*.ap_
+*.dex
+*.keystore
+*.jks

@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Left antenna -->
+    <path
+        android:pathData="M40,29 L47,36"
+        android:strokeWidth="3.5"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" />
+    <!-- Right antenna -->
+    <path
+        android:pathData="M68,29 L61,36"
+        android:strokeWidth="3.5"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" />
+    <!-- TV body outline -->
+    <path
+        android:pathData="M34,36 L74,36 Q82,36 82,44 L82,68 Q82,76 74,76 L34,76 Q26,76 26,68 L26,44 Q26,36 34,36 Z"
+        android:fillColor="#FFFFFF" />
+    <!-- Inner screen -->
+    <path
+        android:pathData="M35,42 L73,42 Q76,42 76,45 L76,67 Q76,70 73,70 L35,70 Q32,70 32,67 L32,45 Q32,42 35,42 Z"
+        android:fillColor="#FB7299" />
+    <!-- Play / download arrow symbol inside screen -->
+    <path
+        android:pathData="M48,48 L63,56 L48,64 Z"
+        android:fillColor="#FFFFFF" />
+    <!-- Small download indicator bar -->
+    <path
+        android:pathData="M42,81 L66,81"
+        android:strokeWidth="3.5"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" />
+</vector>

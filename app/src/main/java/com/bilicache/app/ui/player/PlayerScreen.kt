@@ -1,0 +1,1252 @@
+package com.bilicache.app.ui.player
+
+import android.app.Activity
+import android.content.Context
+import android.content.pm.ActivityInfo
+import android.media.AudioManager
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.annotation.OptIn
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.IosShare
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.outlined.MonetizationOn
+import androidx.compose.material.icons.outlined.PlayCircleOutline
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.StarBorder
+import androidx.compose.material.icons.outlined.Subtitles
+import androidx.compose.material.icons.outlined.ThumbUp
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
+import androidx.compose.material3.TabRowDefaults
+import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
+import coil.compose.AsyncImage
+import com.bilicache.app.AppContainer
+import com.bilicache.app.data.db.CachedPageEntity
+import com.bilicache.app.data.db.CachedVideoEntity
+import com.bilicache.app.data.model.CommentPicture
+import com.bilicache.app.data.model.DanmakuItem
+import com.bilicache.app.ui.comments.CommentListSnapshot
+import com.bilicache.app.ui.comments.CommentSectionTab
+import com.bilicache.app.ui.comments.CommentSortMode
+import com.bilicache.app.ui.comments.CommentUiItem
+import com.bilicache.app.ui.comments.CommentUiMapper
+import com.bilicache.app.ui.comments.FullScreenImageViewerDialog
+import com.bilicache.app.ui.comments.SubReplyDetailPanel
+import com.bilicache.app.ui.components.BiliTagPill
+import com.bilicache.app.ui.components.buildThumbRequest
+import com.bilicache.app.ui.components.rememberBackupTransferController
+import com.bilicache.app.ui.components.resolveImageModel
+import com.bilicache.app.ui.theme.BiliPink
+import com.bilicache.app.util.DanmakuParser
+import com.bilicache.app.util.FormatUtils
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import kotlin.math.abs
+
+/**
+ * Isolated playback clock holder so high-frequency timer updates NEVER recompose PlayerScreen
+ * or the comment LazyColumn below it.
+ */
+@Stable
+class PlaybackClockState {
+    var posMs by mutableLongStateOf(0L)
+    var durationMs by mutableLongStateOf(1L)
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+fun PlayerScreen(
+    bvid: String,
+    container: AppContainer,
+    onBack: () -> Unit
+) {
+    val context = LocalContext.current
+    val activity = context as? Activity
+    val scope = rememberCoroutineScope()
+
+    val video by container.database.videoDao().observeVideo(bvid).collectAsState(initial = null)
+    val pages by container.database.videoDao().observePages(bvid).collectAsState(initial = emptyList())
+    val settings by container.settingsStore.settings.collectAsState()
+    val activeTasks by container.cacheEngine.activeTasks.collectAsState()
+
+    val oid = video?.aid ?: 0L
+    var sortMode by remember { mutableStateOf(CommentSortMode.HOT) }
+
+    // Precompute all @Immutable CommentUiItems on Dispatchers.Default (ZERO main-thread JSON/regex/date work!)
+    val commentSnapshot by remember(oid, sortMode) {
+        if (oid == 0L) {
+            flowOf(CommentListSnapshot())
+        } else {
+            val mainFlow = if (sortMode == CommentSortMode.HOT) {
+                container.database.commentDao().observeMainCommentsByHot(oid)
+            } else {
+                container.database.commentDao().observeMainCommentsByTime(oid)
+            }
+            val subFlow = container.database.commentDao().observeAllSubReplies(oid)
+            combine(mainFlow, subFlow, container.mediaCacheManager.mediaVersion) { mains, subs, _ ->
+                Triple(mains, subs, System.currentTimeMillis() / 1000L)
+            }.conflate().map { (mains, subs, nowSec) ->
+                val subsByRoot = subs.groupBy { it.rootRpid }
+                val uiItems = mains.map { entity ->
+                    val children = subsByRoot[entity.rpid].orEmpty()
+                    CommentUiMapper.mapSingle(entity, children, container.mediaCacheManager, nowSec)
+                }
+                CommentListSnapshot(
+                    mainItems = uiItems,
+                    totalCachedCount = mains.size + subs.size
+                )
+            }.flowOn(Dispatchers.Default)
+        }
+    }.collectAsState(initial = CommentListSnapshot())
+
+    // Current selected page (multi-P support)
+    var currentCid by remember(bvid) { mutableLongStateOf(0L) }
+    LaunchedEffect(video?.cid, video?.lastPlayedCid, pages) {
+        if (currentCid == 0L) {
+            val savedCid = video?.lastPlayedCid ?: 0L
+            currentCid = when {
+                savedCid > 0L && pages.any { it.cid == savedCid && it.videoFilePath.isNotBlank() } -> savedCid
+                pages.any { it.videoFilePath.isNotBlank() } -> pages.first { it.videoFilePath.isNotBlank() }.cid
+                else -> video?.cid ?: 0L
+            }
+        }
+    }
+
+    val activePage = remember(pages, currentCid) { pages.firstOrNull { it.cid == currentCid } }
+    val activeVideoPath = activePage?.videoFilePath?.ifBlank { video?.videoFilePath.orEmpty() } ?: video?.videoFilePath.orEmpty()
+    val activeAudioPath = activePage?.audioFilePath?.ifBlank { video?.audioFilePath.orEmpty() } ?: video?.audioFilePath.orEmpty()
+    val activeDanmakuPath = activePage?.danmakuFilePath?.ifBlank { video?.danmakuFilePath.orEmpty() } ?: video?.danmakuFilePath.orEmpty()
+
+    // Danmaku list loaded asynchronously from local file
+    var danmakus by remember { mutableStateOf<List<DanmakuItem>>(emptyList()) }
+    var showDanmaku by remember { mutableStateOf(settings.showDanmakuByDefault) }
+    LaunchedEffect(activeDanmakuPath) {
+        danmakus = if (activeDanmakuPath.isNotBlank() && File(activeDanmakuPath).exists()) {
+            withContext(Dispatchers.IO) {
+                runCatching { DanmakuParser.parseXml(File(activeDanmakuPath).readText()) }.getOrDefault(emptyList())
+            }
+        } else emptyList()
+    }
+
+    // Media3 ExoPlayer instance
+    val exoPlayer = remember(context) {
+        ExoPlayer.Builder(context).build().apply {
+            playWhenReady = true
+        }
+    }
+
+    // Prepare local DASH (MergingMediaSource) or single MP4 media source
+    var restoredInitialPos by remember(bvid) { mutableStateOf(false) }
+    LaunchedEffect(activeVideoPath, activeAudioPath) {
+        if (activeVideoPath.isBlank() || !File(activeVideoPath).exists()) return@LaunchedEffect
+        val dataSourceFactory = DefaultDataSource.Factory(context)
+        val videoUri = Uri.fromFile(File(activeVideoPath))
+        val videoSource = ProgressiveMediaSource.Factory(dataSourceFactory)
+            .createMediaSource(MediaItem.fromUri(videoUri))
+
+        val finalSource = if (activeAudioPath.isNotBlank() && File(activeAudioPath).exists()) {
+            val audioUri = Uri.fromFile(File(activeAudioPath))
+            val audioSource = ProgressiveMediaSource.Factory(dataSourceFactory)
+                .createMediaSource(MediaItem.fromUri(audioUri))
+            MergingMediaSource(videoSource, audioSource)
+        } else {
+            videoSource
+        }
+
+        exoPlayer.setMediaSource(finalSource)
+        exoPlayer.prepare()
+        if (!restoredInitialPos) {
+            val savedPos = video?.lastPlayedPosMs ?: 0L
+            if (savedPos > 3000L) {
+                exoPlayer.seekTo(savedPos)
+            }
+            restoredInitialPos = true
+        }
+    }
+
+    // Isolated clock & player UI states (NEVER read clock.posMs directly in PlayerScreen body!)
+    val clock = remember { PlaybackClockState() }
+    var isPlaying by remember { mutableStateOf(true) }
+    var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
+    var isFullscreen by remember { mutableStateOf(false) }
+    var controlsVisible by remember { mutableStateOf(true) }
+    var hudText by remember { mutableStateOf<String?>(null) }
+
+    DisposableEffect(exoPlayer) {
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
+                clock.posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                clock.durationMs = exoPlayer.duration.coerceAtLeast(1L)
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                clock.durationMs = exoPlayer.duration.coerceAtLeast(1L)
+                clock.posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+            }
+        }
+        exoPlayer.addListener(listener)
+        onDispose { exoPlayer.removeListener(listener) }
+    }
+
+    // Adaptive zero-waste clock polling:
+    // - 33ms ONLY when actively playing WITH visible danmaku (Draw-phase only, 0 recompositions!)
+    // - 250ms when controls overlay is visible (slider update only!)
+    // - 0 polls when danmaku is off and controls are hidden (0% CPU overhead while browsing comments!)
+    val hasActiveDanmaku = showDanmaku && danmakus.isNotEmpty()
+    LaunchedEffect(exoPlayer, isPlaying, hasActiveDanmaku, controlsVisible) {
+        clock.posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+        clock.durationMs = exoPlayer.duration.coerceAtLeast(1L)
+        val intervalMs = when {
+            isPlaying && hasActiveDanmaku -> 33L
+            controlsVisible -> 250L
+            else -> return@LaunchedEffect
+        }
+        while (true) {
+            delay(intervalMs)
+            clock.posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+            val d = exoPlayer.duration
+            if (d > 0L) clock.durationMs = d
+        }
+    }
+
+    // Auto-hide controls after 3.5s when playing
+    LaunchedEffect(controlsVisible, isPlaying) {
+        if (controlsVisible && isPlaying) {
+            delay(3500L)
+            controlsVisible = false
+        }
+    }
+
+    // Fullscreen orientation & immersive system bars
+    LaunchedEffect(isFullscreen) {
+        if (activity != null) {
+            val window = activity.window
+            val insetsController = WindowCompat.getInsetsController(window, window.decorView)
+            if (isFullscreen) {
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                insetsController.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                insetsController.hide(WindowInsetsCompat.Type.systemBars())
+            } else {
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                insetsController.show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+    }
+
+    // Save playback progress and release ExoPlayer cleanly
+    DisposableEffect(Unit) {
+        onDispose {
+            val pos = exoPlayer.currentPosition
+            val cidSave = currentCid
+            scope.launch(Dispatchers.IO) {
+                if (pos > 0L) {
+                    container.database.videoDao().updatePlaybackPosition(bvid, pos, cidSave)
+                }
+            }
+            exoPlayer.release()
+            if (activity != null) {
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                val insetsController = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+                insetsController.show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+    }
+
+    // Tabs & overlays state
+    var selectedTab by remember { mutableIntStateOf(0) } // 0 = 简介, 1 = 评论
+    var selectedRootItem by remember { mutableStateOf<CommentUiItem?>(null) }
+    var subReplySortByHot by remember { mutableStateOf(false) }
+    var galleryState by remember { mutableStateOf<Pair<List<CommentPicture>, Int>?>(null) }
+
+    // Load sub-replies for the opened thread on Dispatchers.Default ONLY when sheet is open
+    val activeSubReplyItems by produceState(
+        initialValue = emptyList<CommentUiItem>(),
+        key1 = selectedRootItem?.entity?.rpid,
+        key2 = subReplySortByHot,
+        key3 = oid
+    ) {
+        val root = selectedRootItem?.entity
+        if (root == null || oid == 0L) {
+            value = emptyList()
+            return@produceState
+        }
+        val flow = if (subReplySortByHot) {
+            container.database.commentDao().observeSubRepliesByHot(oid, root.rpid)
+        } else {
+            container.database.commentDao().observeSubRepliesByTime(oid, root.rpid)
+        }
+        flow.conflate().map { rawSubs ->
+            CommentUiMapper.mapSubRepliesList(root, rawSubs, subReplySortByHot, container.mediaCacheManager)
+        }.flowOn(Dispatchers.Default).collect { mapped ->
+            value = mapped
+        }
+    }
+
+    BackHandler {
+        when {
+            galleryState != null -> galleryState = null
+            isFullscreen -> isFullscreen = false
+            selectedRootItem != null -> selectedRootItem = null
+            else -> onBack()
+        }
+    }
+
+    val seekToTimestamp = remember(exoPlayer, context) {
+        { targetMs: Long ->
+            exoPlayer.seekTo(targetMs)
+            clock.posMs = targetMs
+            if (!exoPlayer.isPlaying) exoPlayer.play()
+            Toast.makeText(context, "已空降到 ${FormatUtils.formatDurationMs(targetMs)}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val videoObj = video
+    val totalCachedComments = commentSnapshot.totalCachedCount
+    val isRefreshingComments = activeTasks.containsKey(bvid)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(if (isFullscreen) Color.Black else MaterialTheme.colorScheme.background)
+    ) {
+        // 1. Top Video Player Container
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(
+                    if (isFullscreen) Modifier.fillMaxSize()
+                    else Modifier
+                        .background(Color.Black)
+                        .statusBarsPadding()
+                        .aspectRatio(16f / 9f)
+                )
+                .background(Color.Black)
+        ) {
+            if (activeVideoPath.isNotBlank() && File(activeVideoPath).exists()) {
+                AndroidView(
+                    factory = { ctx ->
+                        PlayerView(ctx).apply {
+                            player = exoPlayer
+                            useController = false
+                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            keepScreenOn = true
+                        }
+                    },
+                    update = { it.player = exoPlayer },
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    if (videoObj != null) {
+                        val coverModel = remember(videoObj.coverLocalPath, videoObj.coverUrl) {
+                            resolveImageModel(videoObj.coverLocalPath, videoObj.coverUrl, container.mediaCacheManager)
+                        }
+                        AsyncImage(
+                            model = coverModel,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.55f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = videoObj?.statusMessage ?: "正在加载离线视频...",
+                            color = Color.White,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+            }
+
+            // Danmaku Canvas Layer (reads clock.posMs strictly inside Draw scope -> ZERO recompositions!)
+            DanmakuOverlay(
+                danmakus = danmakus,
+                posProvider = { clock.posMs },
+                visible = showDanmaku,
+                modifier = Modifier.fillMaxSize()
+            )
+
+            // Touch Gesture Layer (reads clock inside gesture handlers -> ZERO recompositions!)
+            PlayerGestureLayer(
+                context = context,
+                activity = activity,
+                exoPlayer = exoPlayer,
+                clock = clock,
+                onSingleTap = { controlsVisible = !controlsVisible },
+                onTogglePlay = { if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play() },
+                onSeekTo = { pos ->
+                    exoPlayer.seekTo(pos)
+                    clock.posMs = pos
+                },
+                onHudUpdate = { hudText = it }
+            )
+
+            if (hudText != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color.Black.copy(alpha = 0.72f))
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                ) {
+                    Text(
+                        text = hudText.orEmpty(),
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
+            androidx.compose.animation.AnimatedVisibility(
+                visible = controlsVisible,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                BiliPlayerControlsOverlay(
+                    title = videoObj?.title.orEmpty(),
+                    qualityBadge = activePage?.qualityDesc?.ifBlank { videoObj?.qualityDesc.orEmpty() }
+                        ?: videoObj?.qualityDesc.orEmpty(),
+                    isPlaying = isPlaying,
+                    clock = clock,
+                    playbackSpeed = playbackSpeed,
+                    showDanmaku = showDanmaku,
+                    hasDanmaku = danmakus.isNotEmpty(),
+                    isFullscreen = isFullscreen,
+                    onBack = { if (isFullscreen) isFullscreen = false else onBack() },
+                    onTogglePlay = { if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play() },
+                    onSeek = { pos ->
+                        exoPlayer.seekTo(pos)
+                        clock.posMs = pos
+                    },
+                    onToggleDanmaku = { showDanmaku = !showDanmaku },
+                    onSelectSpeed = { spd ->
+                        playbackSpeed = spd
+                        exoPlayer.playbackParameters = PlaybackParameters(spd)
+                    },
+                    onToggleFullscreen = { isFullscreen = !isFullscreen }
+                )
+            }
+        }
+
+        // 2. Portrait Bottom Section: `简介` | `评论` Tabs + SubReply Detail Overlay
+        if (!isFullscreen) {
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.surface),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TabRow(
+                            selectedTabIndex = selectedTab,
+                            containerColor = Color.Transparent,
+                            contentColor = BiliPink,
+                            indicator = { tabPositions ->
+                                if (selectedTab < tabPositions.size) {
+                                    TabRowDefaults.SecondaryIndicator(
+                                        modifier = Modifier.tabIndicatorOffset(tabPositions[selectedTab]),
+                                        height = 2.5.dp,
+                                        color = BiliPink
+                                    )
+                                }
+                            },
+                            divider = {},
+                            modifier = Modifier.width(210.dp)
+                        ) {
+                            Tab(
+                                selected = selectedTab == 0,
+                                onClick = { selectedTab = 0 },
+                                text = {
+                                    Text(
+                                        "简介",
+                                        fontWeight = if (selectedTab == 0) FontWeight.Bold else FontWeight.Normal,
+                                        color = if (selectedTab == 0) BiliPink else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        fontSize = 14.sp
+                                    )
+                                }
+                            )
+                            Tab(
+                                selected = selectedTab == 1,
+                                onClick = { selectedTab = 1 },
+                                text = {
+                                    val cNum = if (totalCachedComments > 0) FormatUtils.formatCount(totalCachedComments) else ""
+                                    Text(
+                                        text = if (cNum.isNotEmpty()) "评论 $cNum" else "评论",
+                                        fontWeight = if (selectedTab == 1) FontWeight.Bold else FontWeight.Normal,
+                                        color = if (selectedTab == 1) BiliPink else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        fontSize = 14.sp,
+                                        maxLines = 1
+                                    )
+                                }
+                            )
+                        }
+                        Spacer(Modifier.weight(1f))
+                        BiliTagPill(
+                            text = if (isRefreshingComments) "同步中..." else "离线可用",
+                            bgColor = MaterialTheme.colorScheme.primaryContainer,
+                            textColor = BiliPink
+                        )
+                        Spacer(Modifier.width(12.dp))
+                    }
+                    HorizontalDivider(thickness = 0.6.dp)
+
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        when (selectedTab) {
+                            0 -> {
+                                if (videoObj != null) {
+                                    VideoIntroTab(
+                                        video = videoObj,
+                                        pages = pages,
+                                        currentCid = currentCid,
+                                        totalCachedComments = totalCachedComments,
+                                        isRefreshing = isRefreshingComments,
+                                        container = container,
+                                        onSelectPage = { page ->
+                                            if (page.videoFilePath.isNotBlank() && File(page.videoFilePath).exists()) {
+                                                currentCid = page.cid
+                                            } else {
+                                                Toast.makeText(context, "该分P尚未缓存", Toast.LENGTH_SHORT).show()
+                                            }
+                                        },
+                                        onIncrementalUpdateComments = {
+                                            container.cacheEngine.incrementalUpdateComments(bvid, settings)
+                                            Toast.makeText(context, "开始联网增量更新评论区...", Toast.LENGTH_SHORT).show()
+                                        },
+                                        onSwitchToComments = { selectedTab = 1 }
+                                    )
+                                }
+                            }
+                            1 -> {
+                                CommentSectionTab(
+                                    snapshot = commentSnapshot,
+                                    totalReplyCountRemote = videoObj?.replyCountTotal ?: 0,
+                                    sortMode = sortMode,
+                                    onToggleSort = {
+                                        sortMode = if (sortMode == CommentSortMode.HOT) CommentSortMode.TIME else CommentSortMode.HOT
+                                    },
+                                    onTimestampClick = seekToTimestamp,
+                                    onOpenSubReplies = { rootItem ->
+                                        selectedRootItem = rootItem
+                                        subReplySortByHot = false
+                                    },
+                                    onOpenImageGallery = { pics, idx ->
+                                        galleryState = pics to idx
+                                    },
+                                    onIncrementalRefresh = {
+                                        container.cacheEngine.incrementalUpdateComments(bvid, settings)
+                                        Toast.makeText(context, "开始联网增量更新评论区...", Toast.LENGTH_SHORT).show()
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 3. Half-Screen "评论详情" Sub-Reply Sheet below playing video
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = selectedRootItem != null,
+                    enter = slideInVertically(initialOffsetY = { it }),
+                    exit = slideOutVertically(targetOffsetY = { it }),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    val root = selectedRootItem
+                    if (root != null) {
+                        SubReplyDetailPanel(
+                            rootItem = root,
+                            subReplyItems = activeSubReplyItems,
+                            sortByHot = subReplySortByHot,
+                            onToggleSort = { subReplySortByHot = !subReplySortByHot },
+                            onTimestampClick = seekToTimestamp,
+                            onOpenImageGallery = { pics, idx -> galleryState = pics to idx },
+                            onClose = { selectedRootItem = null }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    galleryState?.let { (pics, idx) ->
+        FullScreenImageViewerDialog(
+            pictures = pics,
+            initialIndex = idx,
+            mediaCache = container.mediaCacheManager,
+            onDismiss = { galleryState = null }
+        )
+    }
+}
+
+@Composable
+private fun PlayerGestureLayer(
+    context: Context,
+    activity: Activity?,
+    exoPlayer: ExoPlayer,
+    clock: PlaybackClockState,
+    onSingleTap: () -> Unit,
+    onTogglePlay: () -> Unit,
+    onSeekTo: (Long) -> Unit,
+    onHudUpdate: (String?) -> Unit
+) {
+    val audioManager = remember(context) { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+    val latestOnSingleTap by rememberUpdatedState(onSingleTap)
+    val latestOnTogglePlay by rememberUpdatedState(onTogglePlay)
+    val latestOnSeekTo by rememberUpdatedState(onSeekTo)
+    val latestOnHudUpdate by rememberUpdatedState(onHudUpdate)
+
+    var dragMode by remember { mutableIntStateOf(0) } // 0=none, 1=seek, 2=brightness, 3=volume
+    var seekTargetMs by remember { mutableLongStateOf(0L) }
+    var startBrightness by remember { mutableFloatStateOf(0.5f) }
+    var startVolume by remember { mutableFloatStateOf(0.5f) }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onTap = { latestOnSingleTap() },
+                    onDoubleTap = { offset ->
+                        val w = size.width.toFloat().coerceAtLeast(1f)
+                        val cur = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        val dur = exoPlayer.duration.coerceAtLeast(1L)
+                        when {
+                            offset.x < w * 0.28f -> latestOnSeekTo((cur - 10_000L).coerceAtLeast(0L))
+                            offset.x > w * 0.72f -> latestOnSeekTo((cur + 10_000L).coerceAtMost(dur))
+                            else -> latestOnTogglePlay()
+                        }
+                    }
+                )
+            }
+            .pointerInput(Unit) {
+                detectDragGestures(
+                    onDragStart = {
+                        dragMode = 0
+                        seekTargetMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        val attrs = activity?.window?.attributes
+                        startBrightness = (attrs?.screenBrightness ?: 0.5f).let { if (it < 0f) 0.5f else it }
+                        val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                        val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                        startVolume = curVol.toFloat() / maxVol.toFloat()
+                    },
+                    onDrag = { change, dragAmount ->
+                        val w = size.width.toFloat().coerceAtLeast(1f)
+                        val h = size.height.toFloat().coerceAtLeast(1f)
+                        if (dragMode == 0) {
+                            if (abs(dragAmount.x) > abs(dragAmount.y) && abs(dragAmount.x) > 4f) {
+                                dragMode = 1
+                            } else if (abs(dragAmount.y) > 4f) {
+                                dragMode = if (change.position.x < w / 2f) 2 else 3
+                            }
+                        }
+                        when (dragMode) {
+                            1 -> {
+                                val dur = exoPlayer.duration.coerceAtLeast(clock.durationMs).coerceAtLeast(1L)
+                                val deltaMs = ((dragAmount.x / w) * 90_000L).toLong()
+                                seekTargetMs = (seekTargetMs + deltaMs).coerceIn(0L, dur)
+                                latestOnHudUpdate("${FormatUtils.formatDurationMs(seekTargetMs)} / ${FormatUtils.formatDurationMs(dur)}")
+                            }
+                            2 -> {
+                                startBrightness = (startBrightness - dragAmount.y / h).coerceIn(0.05f, 1f)
+                                activity?.window?.let { win ->
+                                    val lp = win.attributes
+                                    lp.screenBrightness = startBrightness
+                                    win.attributes = lp
+                                }
+                                latestOnHudUpdate("亮度 ${(startBrightness * 100).toInt()}%")
+                            }
+                            3 -> {
+                                startVolume = (startVolume - dragAmount.y / h).coerceIn(0f, 1f)
+                                val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, (startVolume * maxVol).toInt(), 0)
+                                latestOnHudUpdate("音量 ${(startVolume * 100).toInt()}%")
+                            }
+                        }
+                    },
+                    onDragEnd = {
+                        if (dragMode == 1) latestOnSeekTo(seekTargetMs)
+                        dragMode = 0
+                        latestOnHudUpdate(null)
+                    },
+                    onDragCancel = {
+                        dragMode = 0
+                        latestOnHudUpdate(null)
+                    }
+                )
+            }
+    )
+}
+
+@Composable
+private fun BiliPlayerControlsOverlay(
+    title: String,
+    qualityBadge: String,
+    isPlaying: Boolean,
+    clock: PlaybackClockState,
+    playbackSpeed: Float,
+    showDanmaku: Boolean,
+    hasDanmaku: Boolean,
+    isFullscreen: Boolean,
+    onBack: () -> Unit,
+    onTogglePlay: () -> Unit,
+    onSeek: (Long) -> Unit,
+    onToggleDanmaku: () -> Unit,
+    onSelectSpeed: (Float) -> Unit,
+    onToggleFullscreen: () -> Unit
+) {
+    var speedMenuExpanded by remember { mutableStateOf(false) }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .align(Alignment.TopCenter)
+                .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.7f), Color.Transparent)))
+                .padding(horizontal = 6.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onBack, modifier = Modifier.size(36.dp)) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回", tint = Color.White)
+            }
+            if (isFullscreen) {
+                Text(
+                    text = title,
+                    color = Color.White,
+                    fontSize = 14.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp)
+                )
+            } else {
+                Spacer(Modifier.weight(1f))
+            }
+
+            if (hasDanmaku) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(if (showDanmaku) BiliPink.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.2f))
+                        .clickable { onToggleDanmaku() }
+                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                ) {
+                    Text(
+                        text = if (showDanmaku) "弹 开" else "弹 关",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+            }
+
+            Box {
+                Text(
+                    text = if (playbackSpeed == 1.0f) "倍速" else "${playbackSpeed}x",
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Color.White.copy(alpha = 0.18f))
+                        .clickable { speedMenuExpanded = true }
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+                DropdownMenu(
+                    expanded = speedMenuExpanded,
+                    onDismissRequest = { speedMenuExpanded = false }
+                ) {
+                    listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f).forEach { spd ->
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    "${spd}x",
+                                    color = if (spd == playbackSpeed) BiliPink else MaterialTheme.colorScheme.onSurface,
+                                    fontWeight = if (spd == playbackSpeed) FontWeight.Bold else FontWeight.Normal
+                                )
+                            },
+                            onClick = {
+                                onSelectSpeed(spd)
+                                speedMenuExpanded = false
+                            }
+                        )
+                    }
+                }
+            }
+
+            if (qualityBadge.isNotBlank()) {
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = qualityBadge,
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Color.White.copy(alpha = 0.18f))
+                        .padding(horizontal = 6.dp, vertical = 3.dp)
+                )
+            }
+            Spacer(Modifier.width(6.dp))
+        }
+
+        IconButton(
+            onClick = onTogglePlay,
+            modifier = Modifier
+                .align(Alignment.Center)
+                .size(54.dp)
+                .clip(CircleShape)
+                .background(Color.Black.copy(alpha = 0.48f))
+        ) {
+            Icon(
+                imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                contentDescription = if (isPlaying) "暂停" else "播放",
+                tint = Color.White,
+                modifier = Modifier.size(34.dp)
+            )
+        }
+
+        // Isolated seek row: ONLY this small row reads clock.posMs / clock.durationMs
+        PlaybackSeekRow(
+            isPlaying = isPlaying,
+            clock = clock,
+            isFullscreen = isFullscreen,
+            onTogglePlay = onTogglePlay,
+            onSeek = onSeek,
+            onToggleFullscreen = onToggleFullscreen,
+            modifier = Modifier
+                .fillMaxWidth()
+                .align(Alignment.BottomCenter)
+        )
+    }
+}
+
+@Composable
+private fun PlaybackSeekRow(
+    isPlaying: Boolean,
+    clock: PlaybackClockState,
+    isFullscreen: Boolean,
+    onTogglePlay: () -> Unit,
+    onSeek: (Long) -> Unit,
+    onToggleFullscreen: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val posMs = clock.posMs
+    val durMs = clock.durationMs.coerceAtLeast(1L)
+    Row(
+        modifier = modifier
+            .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.78f))))
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconButton(onClick = onTogglePlay, modifier = Modifier.size(32.dp)) {
+            Icon(
+                imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.size(22.dp)
+            )
+        }
+        Text(
+            text = FormatUtils.formatDurationMs(posMs),
+            color = Color.White,
+            fontSize = 11.sp
+        )
+        Slider(
+            value = (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f),
+            onValueChange = { fraction -> onSeek((fraction * durMs).toLong()) },
+            colors = SliderDefaults.colors(
+                thumbColor = BiliPink,
+                activeTrackColor = BiliPink,
+                inactiveTrackColor = Color.White.copy(alpha = 0.35f)
+            ),
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 6.dp)
+        )
+        Text(
+            text = FormatUtils.formatDurationMs(durMs),
+            color = Color.White,
+            fontSize = 11.sp
+        )
+        IconButton(onClick = onToggleFullscreen, modifier = Modifier.size(34.dp)) {
+            Icon(
+                imageVector = if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                contentDescription = "全屏切换",
+                tint = Color.White,
+                modifier = Modifier.size(22.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun VideoIntroTab(
+    video: CachedVideoEntity,
+    pages: List<CachedPageEntity>,
+    currentCid: Long,
+    totalCachedComments: Int,
+    isRefreshing: Boolean,
+    container: AppContainer,
+    onSelectPage: (CachedPageEntity) -> Unit,
+    onIncrementalUpdateComments: () -> Unit,
+    onSwitchToComments: () -> Unit
+) {
+    val context = LocalContext.current
+    var descExpanded by remember { mutableStateOf(false) }
+    val backupController = rememberBackupTransferController(container)
+    val ownerFaceReq = remember(video.ownerFaceLocalPath, video.ownerFaceUrl) {
+        buildThumbRequest(context, resolveImageModel(video.ownerFaceLocalPath, video.ownerFaceUrl, container.mediaCacheManager), 112)
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            AsyncImage(
+                model = ownerFaceReq,
+                contentDescription = video.ownerName,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+            )
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = video.ownerName.ifBlank { "UP主" },
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = BiliPink
+                )
+                Text(
+                    text = "BV号：${video.bvid}",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            BiliTagPill(
+                text = video.qualityDesc.ifBlank { "离线视频" },
+                bgColor = MaterialTheme.colorScheme.surfaceVariant,
+                textColor = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { descExpanded = !descExpanded },
+            verticalAlignment = Alignment.Top
+        ) {
+            Text(
+                text = video.title,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold,
+                lineHeight = 22.sp,
+                maxLines = if (descExpanded) Int.MAX_VALUE else 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Icon(
+                imageVector = if (descExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                contentDescription = "展开简介",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        Spacer(Modifier.height(6.dp))
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Outlined.PlayCircleOutline, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.width(3.dp))
+                Text(FormatUtils.formatCount(video.viewCount), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Outlined.Subtitles, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.width(3.dp))
+                Text(FormatUtils.formatCount(video.danmakuCount), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Text(
+                text = FormatUtils.formatPubDate(video.pubdate),
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        if (descExpanded && video.desc.isNotBlank()) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = video.desc,
+                fontSize = 12.sp,
+                lineHeight = 18.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        Spacer(Modifier.height(16.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceAround
+        ) {
+            StatIconColumn(Icons.Outlined.ThumbUp, FormatUtils.formatCount(video.likeCount))
+            StatIconColumn(Icons.Outlined.MonetizationOn, FormatUtils.formatCount(video.coinCount))
+            StatIconColumn(Icons.Outlined.StarBorder, FormatUtils.formatCount(video.favCount))
+            StatIconColumn(Icons.Outlined.Share, FormatUtils.formatCount(video.shareCount))
+        }
+
+        if (pages.size > 1) {
+            Spacer(Modifier.height(16.dp))
+            HorizontalDivider(thickness = 0.6.dp)
+            Spacer(Modifier.height(12.dp))
+            Text("选集分P (${pages.size})", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                pages.forEach { p ->
+                    val isCurrent = p.cid == currentCid
+                    val isReady = p.videoFilePath.isNotBlank() && File(p.videoFilePath).exists()
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(
+                                if (isCurrent) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surfaceVariant
+                            )
+                            .border(
+                                width = if (isCurrent) 1.dp else 0.dp,
+                                color = if (isCurrent) BiliPink else Color.Transparent,
+                                shape = RoundedCornerShape(8.dp)
+                            )
+                            .clickable { onSelectPage(p) }
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        Column {
+                            Text(
+                                text = "P${p.page} ${p.partTitle}",
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                color = if (isCurrent) BiliPink else MaterialTheme.colorScheme.onBackground,
+                                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal
+                            )
+                            Text(
+                                text = if (isReady) "已离线缓存" else "未缓存",
+                                fontSize = 10.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(16.dp))
+        HorizontalDivider(thickness = 0.6.dp)
+        Spacer(Modifier.height(14.dp))
+
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Text("离线缓存档案", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "视频占用：${FormatUtils.formatBytes(video.totalSizeBytes)} · 画质：${video.qualityDesc.ifBlank { "默认" }}",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = "已缓存评论：$totalCachedComments 条（点击顶部「评论」Tab 即可断网浏览）",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (video.statusMessage.isNotBlank()) {
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        text = "状态：${video.statusMessage}",
+                        fontSize = 11.sp,
+                        color = BiliPink
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(
+                        onClick = onSwitchToComments,
+                        colors = ButtonDefaults.buttonColors(containerColor = BiliPink),
+                        shape = RoundedCornerShape(20.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("去看离线评论区", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Button(
+                        onClick = onIncrementalUpdateComments,
+                        enabled = !isRefreshing,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.surface,
+                            contentColor = MaterialTheme.colorScheme.onSurface
+                        ),
+                        shape = RoundedCornerShape(20.dp)
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (isRefreshing) "更新中" else "更新评论", fontSize = 12.sp)
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = { backupController.exportVideo(video.bvid, video.title) },
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.IosShare, contentDescription = null, tint = BiliPink, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("导出此视频及评论区离线包 (.bilicache)", color = BiliPink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatIconColumn(icon: ImageVector, label: String) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(22.dp)
+        )
+        Spacer(Modifier.height(3.dp))
+        Text(
+            text = label,
+            fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
