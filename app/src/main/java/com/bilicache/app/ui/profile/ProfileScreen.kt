@@ -43,6 +43,8 @@ import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -112,6 +114,7 @@ fun ProfileScreen(container: AppContainer) {
     var showWebLogin by remember { mutableStateOf(false) }
     var showQrLogin by remember { mutableStateOf(false) }
     var showCookieDialog by remember { mutableStateOf(false) }
+    var showClearMediaDialog by remember { mutableStateOf(false) }
 
     var videoStorageBytes by remember { mutableLongStateOf(0L) }
     var mediaStorageBytes by remember { mutableLongStateOf(0L) }
@@ -366,21 +369,41 @@ fun ProfileScreen(container: AppContainer) {
                         Text("导入离线备份包", color = BiliPink, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
                 }
-                Spacer(Modifier.height(8.dp))
-                OutlinedButton(
-                    onClick = {
-                        scope.launch {
-                            container.mediaCacheManager.clearAllMediaAssets()
-                            refreshUserAndStorage()
-                            Toast.makeText(context, "已清理图片与表情缓存", Toast.LENGTH_SHORT).show()
-                        }
-                    },
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier.fillMaxWidth()
+                HorizontalDivider(modifier = Modifier.padding(top = 14.dp, bottom = 6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Icon(Icons.Default.DeleteSweep, contentDescription = null, tint = BiliPink, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("清理图片/表情缓存（不影响视频与文字评论）", color = BiliPink, fontSize = 12.sp)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "清理图片与表情缓存",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "不影响视频与文字评论，需二次确认",
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
+                        )
+                    }
+                    TextButton(
+                        onClick = { showClearMediaDialog = true },
+                        enabled = mediaStorageBytes > 0L
+                    ) {
+                        Icon(
+                            Icons.Default.DeleteSweep,
+                            contentDescription = null,
+                            tint = if (mediaStorageBytes > 0L) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = if (mediaStorageBytes > 0L) "清理" else "已空",
+                            color = if (mediaStorageBytes > 0L) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+                            fontSize = 12.sp
+                        )
+                    }
                 }
             }
         }
@@ -431,6 +454,68 @@ fun ProfileScreen(container: AppContainer) {
             },
             dismissButton = {
                 TextButton(onClick = { showCrashDialog = false }) { Text("关闭") }
+            }
+        )
+    }
+
+    if (showClearMediaDialog) {
+        var riskAcknowledged by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { showClearMediaDialog = false },
+            title = { Text("确认清理图片与表情缓存？", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "当前占用 ${FormatUtils.formatBytes(mediaStorageBytes)}。清理后将删除已本地化的头像、挂件、表情包与评论配图（已缓存的视频、弹幕与文字评论不会受影响）。",
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp
+                    )
+                    Text(
+                        text = "注意：若原视频已在 B 站下架或处于离线环境，清理后的评论配图和头像将无法重新加载，建议先点击「导出全部离线数据」留档。",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.error,
+                        lineHeight = 17.sp
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Checkbox(
+                            checked = riskAcknowledged,
+                            onCheckedChange = { riskAcknowledged = it },
+                            colors = CheckboxDefaults.colors(checkedColor = BiliPink)
+                        )
+                        Text(
+                            text = "我已知晓上述影响，确认清理",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = riskAcknowledged,
+                    onClick = {
+                        showClearMediaDialog = false
+                        scope.launch {
+                            container.mediaCacheManager.clearAllMediaAssets()
+                            refreshUserAndStorage()
+                            Toast.makeText(context, "已清理图片与表情缓存", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                ) {
+                    Text(
+                        text = "确认清理",
+                        color = if (riskAcknowledged) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearMediaDialog = false }) {
+                    Text("取消", fontWeight = FontWeight.SemiBold)
+                }
             }
         )
     }
