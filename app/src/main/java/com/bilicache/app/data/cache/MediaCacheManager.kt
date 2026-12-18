@@ -23,6 +23,7 @@ import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class MediaCacheManager(
@@ -30,6 +31,12 @@ class MediaCacheManager(
     private val httpClient: OkHttpClient,
     private val mediaAssetDao: MediaAssetDao
 ) {
+    /** Shares underlying connection pool & dispatcher, with tighter timeouts so dead CDN images never stall workers for 60s+. */
+    private val mediaHttpClient: OkHttpClient = httpClient.newBuilder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .writeTimeout(12, TimeUnit.SECONDS)
+        .build()
     val rootCacheDir: File = File(context.filesDir, "bili_cache").apply { mkdirs() }
     val mediaDir: File = File(rootCacheDir, "media").apply { mkdirs() }
     val videosDir: File = File(rootCacheDir, "videos").apply { mkdirs() }
@@ -228,7 +235,7 @@ class MediaCacheManager(
                 .header("User-Agent", BiliApiClient.USER_AGENT)
                 .header("Referer", BiliApiClient.REFERER)
                 .build()
-            httpClient.newCall(req).execute().use { resp ->
+            mediaHttpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@runCatching false
                 val body = resp.body ?: return@runCatching false
                 val tmp = File(target.parentFile, "${target.name}.tmp")

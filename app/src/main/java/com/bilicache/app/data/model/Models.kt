@@ -149,7 +149,9 @@ data class SubReplyPage(
     val totalCount: Int,
     val pageNum: Int,
     val pageSize: Int,
-    val replies: List<RemoteComment>
+    val replies: List<RemoteComment>,
+    /** True when Bilibili returns sentinel page={num:0,size:0,count:0} with empty replies (guest/cookie pagination block). */
+    val isEmptySentinel: Boolean = false
 )
 
 data class DanmakuItem(

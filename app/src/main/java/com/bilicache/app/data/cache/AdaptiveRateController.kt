@@ -7,66 +7,128 @@ import kotlin.random.Random
 
 /**
  * Shared adaptive rate controller across concurrent comment crawler workers.
- * Runs fast under normal responses, automatically slows down & cools off on 412 / -352 / -509,
- * and gradually recovers speed after consecutive clean responses.
+ *
+ * Key improvements over naive per-worker sleeping:
+ * 1. Global staggered dispatch slot reservation: eliminates micro-bursts where N workers wake up
+ *    at the same millisecond and trigger Bilibili -352 / 412 QPS rate limits.
+ * 2. Risk-hit debounce window (2s): when several in-flight workers fail on the same rate-limit
+ *    burst, backoff escalates ONCE instead of multiplying 6x in 10ms.
+ * 3. Faster clean-streak recovery: recovers -25% every 6 clean responses (instead of 15) and
+ *    decays consecutive risk streak so speed never stays stuck throttled for minutes.
  */
 class AdaptiveRateController(
-    val safeMode: Boolean
+    val safeMode: Boolean,
+    private val clockMs: () -> Long = { System.currentTimeMillis() }
 ) {
-    val subReplyConcurrency: Int = if (safeMode) 3 else 6
+    val subReplyConcurrency: Int = if (safeMode) 3 else 5
 
-    private val backoffMultiplierPct = AtomicInteger(100) // 100 = 1.0x, up to 400 = 4.0x
+    private val backoffMultiplierPct = AtomicInteger(100) // 100 = 1.0x, up to 350 = 3.5x
     private val consecutiveSuccesses = AtomicInteger(0)
+    private val consecutiveRiskStreak = AtomicInteger(0)
     private val cooldownUntilMs = AtomicLong(0L)
+    private val nextDispatchSlotMs = AtomicLong(0L)
+    private val lastRiskEscalationMs = AtomicLong(0L)
     private val riskHitCount = AtomicInteger(0)
 
     fun currentMultiplier(): Double = backoffMultiplierPct.get() / 100.0
     fun totalRiskHits(): Int = riskHitCount.get()
+
+    fun remainingCooldownMs(nowMs: Long = clockMs()): Long {
+        return (cooldownUntilMs.get() - nowMs).coerceAtLeast(0L)
+    }
 
     fun computeDelayMs(isSubReply: Boolean): Long {
         val baseMin: Long
         val baseMax: Long
         if (safeMode) {
             if (isSubReply) {
-                baseMin = 120L; baseMax = 240L
+                baseMin = 95L; baseMax = 145L
             } else {
-                baseMin = 220L; baseMax = 420L
+                baseMin = 170L; baseMax = 260L
             }
         } else {
             if (isSubReply) {
-                baseMin = 30L; baseMax = 80L
+                baseMin = 35L; baseMax = 65L
             } else {
-                baseMin = 60L; baseMax = 150L
+                baseMin = 60L; baseMax = 115L
             }
         }
         val raw = Random.nextLong(baseMin, baseMax + 1L)
         return (raw * currentMultiplier()).toLong()
     }
 
-    suspend fun awaitPacing(isSubReply: Boolean) {
-        val now = System.currentTimeMillis()
-        val waitCooldown = cooldownUntilMs.get() - now
-        if (waitCooldown > 0L) {
-            delay(waitCooldown)
+    /**
+     * Atomically reserves the next staggered dispatch time across all workers.
+     * Callers MUST invoke this BEFORE acquiring the HTTP semaphore so permits are never held while sleeping.
+     */
+    internal fun reserveDispatchWaitMs(isSubReply: Boolean, nowMs: Long = clockMs()): Long {
+        val spacing = computeDelayMs(isSubReply).coerceAtLeast(15L)
+        while (true) {
+            val prevSlot = nextDispatchSlotMs.get()
+            val cooldown = cooldownUntilMs.get()
+            val earliest = maxOf(nowMs, cooldown, prevSlot)
+            val nextSlot = earliest + spacing
+            if (nextDispatchSlotMs.compareAndSet(prevSlot, nextSlot)) {
+                return (earliest - nowMs).coerceAtLeast(0L)
+            }
         }
-        val pace = computeDelayMs(isSubReply)
-        if (pace > 0L) delay(pace)
+    }
+
+    suspend fun awaitPacing(isSubReply: Boolean) {
+        val waitMs = reserveDispatchWaitMs(isSubReply)
+        if (waitMs > 0L) {
+            delay(waitMs)
+        }
+        // If a risk cooldown was triggered while we were waiting, honor the updated cooldown too
+        val extraCooldown = remainingCooldownMs()
+        if (extraCooldown > 0L) {
+            delay(extraCooldown)
+        }
     }
 
     fun onSuccess() {
         val streak = consecutiveSuccesses.incrementAndGet()
-        if (streak >= 15) {
+        if (streak >= 6) {
             consecutiveSuccesses.set(0)
             backoffMultiplierPct.updateAndGet { cur -> (cur - 25).coerceAtLeast(100) }
+            consecutiveRiskStreak.updateAndGet { cur -> (cur - 1).coerceAtLeast(0) }
         }
     }
 
-    fun onRiskHit(nowMs: Long = System.currentTimeMillis()): Long {
+    /**
+     * Records a risk-control hit (412 / -352 / -509 / 429).
+     * Concurrent hits within the active debounce window share the existing cooldown instead of
+     * compounding backoff repeatedly.
+     */
+    fun onRiskHit(nowMs: Long = clockMs()): Long {
         consecutiveSuccesses.set(0)
-        val hits = riskHitCount.incrementAndGet()
-        backoffMultiplierPct.updateAndGet { cur -> (cur * 2).coerceAtMost(400) }
-        val cooldownMs = (2500L * hits.coerceAtMost(3))
-        cooldownUntilMs.updateAndGet { prev -> maxOf(prev, nowMs + cooldownMs) }
+        val lastEsc = lastRiskEscalationMs.get()
+        val existingCooldownEnd = cooldownUntilMs.get()
+
+        // Debounce concurrent workers failing from the same rate-limit burst
+        if (lastEsc > 0L && (nowMs - lastEsc < RISK_DEBOUNCE_MS || nowMs < existingCooldownEnd)) {
+            return (existingCooldownEnd - nowMs).coerceAtLeast(500L)
+        }
+
+        if (!lastRiskEscalationMs.compareAndSet(lastEsc, nowMs)) {
+            val updatedEnd = cooldownUntilMs.get()
+            return (updatedEnd - nowMs).coerceAtLeast(500L)
+        }
+
+        riskHitCount.incrementAndGet()
+        val streak = consecutiveRiskStreak.incrementAndGet().coerceAtMost(4)
+        backoffMultiplierPct.updateAndGet { cur ->
+            val next = (cur * 3) / 2
+            next.coerceIn(150, 350)
+        }
+        val cooldownMs = 2000L * streak // 2s -> 4s -> 6s -> 8s
+        val targetUntil = nowMs + cooldownMs
+        cooldownUntilMs.updateAndGet { prev -> maxOf(prev, targetUntil) }
+        nextDispatchSlotMs.updateAndGet { prev -> maxOf(prev, targetUntil) }
         return cooldownMs
+    }
+
+    companion object {
+        internal const val RISK_DEBOUNCE_MS = 2000L
     }
 }

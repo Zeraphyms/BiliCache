@@ -137,11 +137,22 @@ class BiliApiClient(
             if (resp.code == 412) {
                 throw BiliApiException(412, "触发 B 站风控校验 (412)，请稍候重试或登录后再试")
             }
+            if (resp.code == 429) {
+                throw BiliApiException(429, "请求过于频繁 (429)，正在自动限速重试")
+            }
             val body = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful && body.isBlank()) {
+            val trimmed = body.trimStart()
+            if (!resp.isSuccessful && (trimmed.isBlank() || !trimmed.startsWith("{"))) {
                 throw BiliApiException(resp.code, "HTTP 请求失败: ${resp.code}")
             }
-            json.parseToJsonElement(body).jsonObject
+            if (trimmed.isBlank() || !trimmed.startsWith("{")) {
+                throw BiliApiException(-502, "接口返回非 JSON 响应 (HTTP ${resp.code})")
+            }
+            runCatching {
+                json.parseToJsonElement(trimmed).jsonObject
+            }.getOrElse {
+                throw BiliApiException(-502, "接口响应解析异常 (HTTP ${resp.code})")
+            }
         }
     }
 
@@ -445,7 +456,8 @@ class BiliApiClient(
     suspend fun fetchMainComments(
         oid: Long,
         mode: Int = 3,
-        nextOffset: String = ""
+        nextOffset: String = "",
+        bvid: String = ""
     ): CommentMainPage {
         ensureSessionWarmup()
         val paginationJson = if (nextOffset.isBlank()) {
@@ -464,7 +476,8 @@ class BiliApiClient(
             "pagination_str" to paginationJson
         )
         val url = buildWbiUrl("/x/v2/reply/wbi/main", params)
-        val root = executeJson(url)
+        val referer = if (bvid.isNotBlank()) "https://www.bilibili.com/video/$bvid/" else REFERER
+        val root = executeJson(url, referer = referer)
         val code = root.int("code")
         if (code != 0) {
             throw BiliApiException(code, root.str("message").ifBlank { "获取评论区失败 ($code)" })
@@ -506,11 +519,13 @@ class BiliApiClient(
         rootRpid: Long,
         page: Int,
         pageSize: Int = 20,
-        upMid: Long = 0L
+        upMid: Long = 0L,
+        bvid: String = ""
     ): SubReplyPage {
         ensureSessionWarmup()
-        val url = "$apiBaseUrl/x/v2/reply/reply?oid=$oid&type=1&root=$rootRpid&pn=$page&ps=$pageSize"
-        val root = executeJson(url)
+        val url = "$apiBaseUrl/x/v2/reply/reply?oid=$oid&type=1&root=$rootRpid&pn=$page&ps=$pageSize&web_location=333.788"
+        val referer = if (bvid.isNotBlank()) "https://www.bilibili.com/video/$bvid/" else REFERER
+        val root = executeJson(url, referer = referer)
         val code = root.int("code")
         if (code != 0) {
             throw BiliApiException(code, root.str("message").ifBlank { "获取楼中楼失败 ($code)" })
@@ -521,11 +536,16 @@ class BiliApiClient(
         val replies = data.arr("replies").mapNotNull { el ->
             (el as? JsonObject)?.let { parseCommentObj(it, actualUpMid, forceTop = false) }
         }
+        val rawNum = pageObj.int("num")
+        val rawSize = pageObj.int("size")
+        val rawCount = pageObj.int("count")
+        val isSentinel = rawNum == 0 && rawSize == 0 && rawCount == 0 && replies.isEmpty()
         return SubReplyPage(
-            totalCount = pageObj.int("count"),
-            pageNum = pageObj.int("num").takeIf { it > 0 } ?: page,
-            pageSize = pageObj.int("size").takeIf { it > 0 } ?: pageSize,
-            replies = replies
+            totalCount = rawCount,
+            pageNum = rawNum.takeIf { it > 0 } ?: page,
+            pageSize = rawSize.takeIf { it > 0 } ?: pageSize,
+            replies = replies,
+            isEmptySentinel = isSentinel
         )
     }
 

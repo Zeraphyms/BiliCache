@@ -143,6 +143,20 @@ interface CommentDao {
     )
     fun observeSubRepliesByHot(oid: Long, rootRpid: Long): Flow<List<CachedCommentEntity>>
 
+    @Query("SELECT rpid FROM cached_comments WHERE oid = :oid")
+    suspend fun getAllRpidsForOid(oid: Long): List<Long>
+
+    @Query(
+        """
+        SELECT m.* FROM cached_comments m
+        WHERE m.oid = :oid AND m.rootRpid = 0 AND m.rcount > 0
+          AND (SELECT COUNT(*) FROM cached_comments s WHERE s.oid = :oid AND s.rootRpid = m.rpid) < m.rcount
+        ORDER BY m.isTop DESC, m.likeCount DESC, m.hotOrder ASC, m.rcount DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun getIncompleteHotRoots(oid: Long, limit: Int = 100): List<CachedCommentEntity>
+
     @Query("SELECT * FROM cached_comments WHERE oid = :oid")
     suspend fun getAllForOid(oid: Long): List<CachedCommentEntity>
 

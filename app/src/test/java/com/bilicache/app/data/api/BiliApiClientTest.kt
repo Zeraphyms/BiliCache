@@ -196,10 +196,54 @@ class BiliApiClientTest {
             )
         )
 
-        val page = client.fetchSubReplies(oid = 888L, rootRpid = 1001L, page = 1)
+        val page = client.fetchSubReplies(oid = 888L, rootRpid = 1001L, page = 1, bvid = "BV1GJ411x7h7")
         assertEquals(42, page.totalCount)
         assertEquals(1, page.replies.size)
         assertEquals(2001L, page.replies.first().rpid)
         assertTrue(page.replies.first().isUpOwner)
+        assertTrue(!page.isEmptySentinel)
+
+        val recorded = server.takeRequest()
+        assertTrue(recorded.path.orEmpty().contains("web_location=333.788"))
+        assertEquals("https://www.bilibili.com/video/BV1GJ411x7h7/", recorded.getHeader("Referer"))
+    }
+
+    @Test
+    fun `fetchSubReplies detects empty sentinel page when pagination is auth-limited`() = runTest {
+        server.enqueue(
+            MockResponse().setBody(
+                """
+                {
+                  "code": 0,
+                  "data": {
+                    "upper": { "mid": 0 },
+                    "page": { "num": 0, "size": 0, "count": 0 },
+                    "replies": null
+                  }
+                }
+                """.trimIndent()
+            )
+        )
+
+        val page = client.fetchSubReplies(oid = 888L, rootRpid = 1001L, page = 2)
+        assertTrue(page.isEmptySentinel)
+        assertTrue(page.replies.isEmpty())
+    }
+
+    @Test
+    fun `executeJson maps HTTP 429 and HTML 502 errors to BiliApiException`() = runTest {
+        server.enqueue(MockResponse().setResponseCode(429).setBody("Too Many Requests"))
+        val ex429 = runCatching {
+            client.fetchSubReplies(oid = 888L, rootRpid = 1001L, page = 1)
+        }.exceptionOrNull()
+        assertTrue(ex429 is BiliApiException)
+        assertEquals(429, (ex429 as BiliApiException).code)
+
+        server.enqueue(MockResponse().setResponseCode(502).setBody("<html>Bad Gateway</html>"))
+        val ex502 = runCatching {
+            client.fetchSubReplies(oid = 888L, rootRpid = 1001L, page = 1)
+        }.exceptionOrNull()
+        assertTrue(ex502 is BiliApiException)
+        assertEquals(502, (ex502 as BiliApiException).code)
     }
 }
