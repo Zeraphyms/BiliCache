@@ -115,7 +115,6 @@ import com.bilicache.app.AppContainer
 import com.bilicache.app.data.db.CachedPageEntity
 import com.bilicache.app.data.db.CachedVideoEntity
 import com.bilicache.app.data.model.CommentPicture
-import com.bilicache.app.data.model.DanmakuItem
 import com.bilicache.app.ui.comments.CommentListSnapshot
 import com.bilicache.app.ui.comments.CommentSectionTab
 import com.bilicache.app.ui.comments.CommentSortMode
@@ -216,13 +215,16 @@ fun PlayerScreen(
     val activeAudioPath = activePage?.audioFilePath?.ifBlank { video?.audioFilePath.orEmpty() } ?: video?.audioFilePath.orEmpty()
     val activeDanmakuPath = activePage?.danmakuFilePath?.ifBlank { video?.danmakuFilePath.orEmpty() } ?: video?.danmakuFilePath.orEmpty()
 
-    // Danmaku list loaded asynchronously from local file
-    var danmakus by remember { mutableStateOf<List<DanmakuItem>>(emptyList()) }
+    // Danmaku list parsed & collision-free lane-scheduled off-thread
+    var danmakus by remember { mutableStateOf<List<ScheduledDanmaku>>(emptyList()) }
     var showDanmaku by remember { mutableStateOf(settings.showDanmakuByDefault) }
     LaunchedEffect(activeDanmakuPath) {
         danmakus = if (activeDanmakuPath.isNotBlank() && File(activeDanmakuPath).exists()) {
-            withContext(Dispatchers.IO) {
-                runCatching { DanmakuParser.parseXml(File(activeDanmakuPath).readText()) }.getOrDefault(emptyList())
+            withContext(Dispatchers.Default) {
+                runCatching {
+                    val parsed = DanmakuParser.parseXml(File(activeDanmakuPath).readText())
+                    DanmakuLaneScheduler.schedule(parsed)
+                }.getOrDefault(emptyList())
             }
         } else emptyList()
     }
@@ -267,6 +269,7 @@ fun PlayerScreen(
     val clock = remember { PlaybackClockState() }
     var isPlaying by remember { mutableStateOf(true) }
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
+    var seekRevision by remember { mutableIntStateOf(0) }
     var isFullscreen by remember { mutableStateOf(false) }
     var controlsVisible by remember { mutableStateOf(true) }
     var hudText by remember { mutableStateOf<String?>(null) }
@@ -288,21 +291,15 @@ fun PlayerScreen(
         onDispose { exoPlayer.removeListener(listener) }
     }
 
-    // Adaptive zero-waste clock polling:
-    // - 33ms ONLY when actively playing WITH visible danmaku (Draw-phase only, 0 recompositions!)
-    // - 250ms when controls overlay is visible (slider update only!)
-    // - 0 polls when danmaku is off and controls are hidden (0% CPU overhead while browsing comments!)
-    val hasActiveDanmaku = showDanmaku && danmakus.isNotEmpty()
-    LaunchedEffect(exoPlayer, isPlaying, hasActiveDanmaku, controlsVisible) {
+    // Decoupled seek-bar clock polling: ONLY runs at 300ms while controls overlay is visible!
+    // (DanmakuOverlay runs its own hardware-VSync interpolated clock with ZERO recompositions!)
+    LaunchedEffect(exoPlayer, controlsVisible, isPlaying) {
         clock.posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-        clock.durationMs = exoPlayer.duration.coerceAtLeast(1L)
-        val intervalMs = when {
-            isPlaying && hasActiveDanmaku -> 33L
-            controlsVisible -> 250L
-            else -> return@LaunchedEffect
-        }
+        val d0 = exoPlayer.duration
+        if (d0 > 0L) clock.durationMs = d0
+        if (!controlsVisible) return@LaunchedEffect
         while (true) {
-            delay(intervalMs)
+            delay(300L)
             clock.posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
             val d = exoPlayer.duration
             if (d > 0L) clock.durationMs = d
@@ -396,6 +393,7 @@ fun PlayerScreen(
         { targetMs: Long ->
             exoPlayer.seekTo(targetMs)
             clock.posMs = targetMs
+            seekRevision++
             if (!exoPlayer.isPlaying) exoPlayer.play()
             Toast.makeText(context, "已空降到 ${FormatUtils.formatDurationMs(targetMs)}", Toast.LENGTH_SHORT).show()
         }
@@ -464,10 +462,13 @@ fun PlayerScreen(
                 }
             }
 
-            // Danmaku Canvas Layer (reads clock.posMs strictly inside Draw scope -> ZERO recompositions!)
+            // Hardware-VSync 60/90/120Hz Danmaku Canvas Layer (ZERO recompositions!)
             DanmakuOverlay(
                 danmakus = danmakus,
-                posProvider = { clock.posMs },
+                isPlaying = isPlaying,
+                playbackSpeed = playbackSpeed,
+                seekRevision = seekRevision,
+                playerPosProvider = { exoPlayer.currentPosition.coerceAtLeast(0L) },
                 visible = showDanmaku,
                 modifier = Modifier.fillMaxSize()
             )
@@ -483,6 +484,7 @@ fun PlayerScreen(
                 onSeekTo = { pos ->
                     exoPlayer.seekTo(pos)
                     clock.posMs = pos
+                    seekRevision++
                 },
                 onHudUpdate = { hudText = it }
             )
@@ -525,6 +527,7 @@ fun PlayerScreen(
                     onSeek = { pos ->
                         exoPlayer.seekTo(pos)
                         clock.posMs = pos
+                        seekRevision++
                     },
                     onToggleDanmaku = { showDanmaku = !showDanmaku },
                     onSelectSpeed = { spd ->

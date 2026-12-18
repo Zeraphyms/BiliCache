@@ -50,4 +50,20 @@ class DanmakuParserTest {
         val list = DanmakuParser.parseXml(decoded)
         assertEquals(3, list.size)
     }
+
+    @Test
+    fun `lane scheduler assigns distinct non-overlapping lanes for simultaneous danmakus`() {
+        val simultaneous = (0 until 5).map { idx ->
+            com.bilicache.app.data.model.DanmakuItem(
+                timeMs = 1_000L + idx * 50L,
+                mode = 1,
+                fontSize = 25,
+                colorRgb = 0xFFFFFF,
+                text = "弹幕测试 $idx"
+            )
+        }
+        val scheduled = com.bilicache.app.ui.player.DanmakuLaneScheduler.schedule(simultaneous)
+        assertEquals(5, scheduled.size)
+        assertEquals(5, scheduled.map { it.lane }.toSet().size)
+    }
 }
