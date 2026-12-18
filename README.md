@@ -2,7 +2,7 @@
 
 一款原生 Kotlin + Jetpack Compose 打造的精简离线 B 站 Android 客户端，**专注「缓存视频 + 观看视频 + 完整离线评论区」**，1:1 还原原版 B 站安卓端播放与刷评论体验。
 
-> 前往右侧 **[Releases](../../releases)** 下载最新安装包 `BiliCache-v1.0.6.apk`（Android 8.0+，仅 3.38 MB）。
+> 前往右侧 **[Releases](../../releases)** 下载最新安装包 `BiliCache-v1.0.8.apk`（Android 8.0+，仅 3.39 MB）。
 
 ---
 
