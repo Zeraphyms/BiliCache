@@ -689,6 +689,31 @@ fun RichCommentText(
     }
 }
 
+internal data class PictureBoxSizeDp(
+    val widthDp: Float,
+    val heightDp: Float,
+    val isLongImage: Boolean
+)
+
+internal fun computeSinglePictureBoxDp(widthPx: Int, heightPx: Int): PictureBoxSizeDp {
+    if (widthPx <= 0 || heightPx <= 0) {
+        return PictureBoxSizeDp(widthDp = 180f, heightDp = 150f, isLongImage = false)
+    }
+    val rawRatio = (widthPx.toFloat() / heightPx.toFloat()).takeIf { it.isFinite() && it > 0f } ?: 1.2f
+    val isLong = heightPx.toFloat() > widthPx.toFloat() * 2.2f
+    return if (rawRatio >= 1f) {
+        val clamped = rawRatio.coerceAtMost(2.0f)
+        val w = 200f
+        val h = (w / clamped).coerceIn(100f, 200f)
+        PictureBoxSizeDp(widthDp = w, heightDp = h, isLongImage = false)
+    } else {
+        val clamped = rawRatio.coerceIn(0.55f, 1.0f)
+        val h = 210f
+        val w = (h * clamped).coerceIn(115f, 200f)
+        PictureBoxSizeDp(widthDp = w, heightDp = h, isLongImage = isLong)
+    }
+}
+
 @Composable
 private fun CommentPictureGrid(
     pictures: List<CommentPicture>,
@@ -698,43 +723,76 @@ private fun CommentPictureGrid(
     val context = LocalContext.current
     if (pictures.size == 1) {
         val pic = pictures.first()
-        val ratio = if (pic.width > 0 && pic.height > 0) {
-            (pic.width.toFloat() / pic.height.toFloat()).takeIf { it.isFinite() }?.coerceIn(0.65f, 1.8f) ?: 1.2f
-        } else 1.2f
+        val boxSize = remember(pic.width, pic.height) {
+            computeSinglePictureBoxDp(pic.width, pic.height)
+        }
         val req = remember(pictureModels.firstOrNull()) {
             buildThumbRequest(context, pictureModels.firstOrNull(), 540, 540)
         }
-        AsyncImage(
-            model = req,
-            contentDescription = "评论配图",
-            contentScale = ContentScale.Crop,
+        Box(
             modifier = Modifier
-                .width(190.dp)
-                .heightIn(max = 220.dp)
-                .aspectRatio(ratio)
+                .size(width = boxSize.widthDp.dp, height = boxSize.heightDp.dp)
                 .clip(RoundedCornerShape(8.dp))
                 .background(MaterialTheme.colorScheme.surfaceVariant)
                 .clickable { onClickPicture(0) }
-        )
+        ) {
+            AsyncImage(
+                model = req,
+                contentDescription = "评论配图",
+                contentScale = ContentScale.Crop,
+                alignment = if (boxSize.isLongImage) Alignment.TopCenter else Alignment.Center,
+                modifier = Modifier.fillMaxSize()
+            )
+            if (boxSize.isLongImage) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(5.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Color.Black.copy(alpha = 0.65f))
+                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                ) {
+                    Text("长图", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+        }
     } else {
         val rows = remember(pictures) { pictures.chunked(3) }
         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
             rows.forEachIndexed { rIdx, rowPics ->
                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    rowPics.forEachIndexed { cIdx, _ ->
+                    rowPics.forEachIndexed { cIdx, pic ->
                         val flatIdx = rIdx * 3 + cIdx
                         val model = pictureModels.getOrNull(flatIdx)
                         val req = remember(model) { buildThumbRequest(context, model, 280, 280) }
-                        AsyncImage(
-                            model = req,
-                            contentDescription = "评论配图",
-                            contentScale = ContentScale.Crop,
+                        val isLong = pic.width > 0 && pic.height.toFloat() > pic.width.toFloat() * 2.2f
+                        Box(
                             modifier = Modifier
                                 .size(86.dp)
                                 .clip(RoundedCornerShape(6.dp))
                                 .background(MaterialTheme.colorScheme.surfaceVariant)
                                 .clickable { onClickPicture(flatIdx) }
-                        )
+                        ) {
+                            AsyncImage(
+                                model = req,
+                                contentDescription = "评论配图",
+                                contentScale = ContentScale.Crop,
+                                alignment = if (isLong) Alignment.TopCenter else Alignment.Center,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                            if (isLong) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .padding(3.dp)
+                                        .clip(RoundedCornerShape(3.dp))
+                                        .background(Color.Black.copy(alpha = 0.65f))
+                                        .padding(horizontal = 4.dp, vertical = 0.5.dp)
+                                ) {
+                                    Text("长图", color = Color.White, fontSize = 9.sp)
+                                }
+                            }
+                        }
                     }
                 }
             }
