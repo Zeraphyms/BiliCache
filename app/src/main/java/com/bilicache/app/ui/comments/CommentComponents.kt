@@ -7,29 +7,35 @@ import android.provider.MediaStore
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.appendInlineContent
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Close
@@ -49,6 +55,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -56,9 +63,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.LinkAnnotation
@@ -76,6 +85,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import coil.size.Size
 import com.bilicache.app.data.cache.MediaCacheManager
 import com.bilicache.app.data.model.CommentPicture
 import com.bilicache.app.ui.components.BiliFanMedalBadge
@@ -922,6 +933,7 @@ fun FullScreenImageViewerDialog(
     val pagerState = rememberPagerState(initialPage = initialIndex.coerceIn(0, (pictures.size - 1).coerceAtLeast(0))) {
         pictures.size
     }
+    var pagerScrollEnabled by remember { mutableStateOf(true) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -932,46 +944,34 @@ fun FullScreenImageViewerDialog(
                 .fillMaxSize()
                 .background(Color.Black)
         ) {
-            HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { page ->
-                var scale by remember { mutableFloatStateOf(1f) }
-                var offset by remember { mutableStateOf(Offset.Zero) }
+            HorizontalPager(
+                state = pagerState,
+                userScrollEnabled = pagerScrollEnabled,
+                modifier = Modifier.fillMaxSize()
+            ) { page ->
                 val pic = pictures[page]
                 val model = remember(pic.url) { resolveImageModel(null, pic.url, mediaCache) }
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .pointerInput(Unit) {
-                            detectTransformGestures { _, pan, zoom, _ ->
-                                val nextScale = (scale * zoom).coerceIn(1f, 4f)
-                                scale = nextScale
-                                offset = if (nextScale > 1f) offset + pan else Offset.Zero
-                            }
+                FullScreenZoomablePage(
+                    model = model,
+                    initialWidthPx = pic.width,
+                    initialHeightPx = pic.height,
+                    onZoomStateChanged = { zoomed ->
+                        if (pagerState.currentPage == page) {
+                            pagerScrollEnabled = !zoomed
                         }
-                        .clickable { onDismiss() },
-                    contentAlignment = Alignment.Center
-                ) {
-                    AsyncImage(
-                        model = model,
-                        contentDescription = "大图预览",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer(
-                                scaleX = scale,
-                                scaleY = scale,
-                                translationX = offset.x,
-                                translationY = offset.y
-                            )
-                    )
-                }
+                    },
+                    onSingleTap = onDismiss
+                )
             }
 
+            // Top bar with subtle dark scrim so counter/save/close stay legible over bright long images
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.TopCenter)
-                    .padding(horizontal = 16.dp, vertical = 20.dp),
+                    .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.65f), Color.Transparent)))
+                    .statusBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -998,6 +998,155 @@ fun FullScreenImageViewerDialog(
                         Icon(Icons.Default.Close, contentDescription = "关闭", tint = Color.White)
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FullScreenZoomablePage(
+    model: Any?,
+    initialWidthPx: Int,
+    initialHeightPx: Int,
+    onZoomStateChanged: (Boolean) -> Unit,
+    onSingleTap: () -> Unit
+) {
+    val context = LocalContext.current
+    var decodedW by remember(model) { mutableIntStateOf(initialWidthPx) }
+    var decodedH by remember(model) { mutableIntStateOf(initialHeightPx) }
+    var scale by remember(model) { mutableFloatStateOf(1f) }
+    var offset by remember(model) { mutableStateOf(Offset.Zero) }
+    val scrollState = rememberScrollState()
+
+    val fullRequest = remember(model) {
+        model?.let {
+            ImageRequest.Builder(context)
+                .data(it)
+                .size(Size.ORIGINAL)
+                .allowRgb565(false)
+                .build()
+        }
+    }
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(model) {
+                detectTapGestures(
+                    onTap = { onSingleTap() },
+                    onDoubleTap = {
+                        if (scale > 1.05f) {
+                            scale = 1f
+                            offset = Offset.Zero
+                            onZoomStateChanged(false)
+                        } else {
+                            scale = 2.5f
+                            offset = Offset.Zero
+                            onZoomStateChanged(true)
+                        }
+                    }
+                )
+            }
+            .pointerInput(model) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    do {
+                        val event = awaitPointerEvent()
+                        val pressedCount = event.changes.count { it.pressed }
+                        val zoomChange = event.calculateZoom()
+                        val panChange = event.calculatePan()
+
+                        // Only intercept for 2-finger pinch zoom OR panning while zoomed in!
+                        // At 1x single-finger, let verticalScroll (long images) & HorizontalPager handle scrolling smoothly!
+                        if (pressedCount >= 2 || scale > 1.02f) {
+                            val nextScale = (scale * zoomChange).coerceIn(1f, 5f)
+                            scale = nextScale
+                            if (nextScale <= 1.02f) {
+                                scale = 1f
+                                offset = Offset.Zero
+                                onZoomStateChanged(false)
+                            } else {
+                                onZoomStateChanged(true)
+                                val maxX = (size.width * (nextScale - 1f)) * 0.5f
+                                val maxY = (size.height * (nextScale - 1f)) * 0.5f
+                                offset = Offset(
+                                    x = (offset.x + panChange.x).coerceIn(-maxX, maxX),
+                                    y = (offset.y + panChange.y).coerceIn(-maxY, maxY)
+                                )
+                            }
+                            event.changes.forEach { change ->
+                                if (change.positionChanged()) change.consume()
+                            }
+                        }
+                    } while (event.changes.any { it.pressed })
+                }
+            }
+    ) {
+        val viewportW = maxWidth
+        val viewportH = maxHeight
+        val isTallImage = remember(decodedW, decodedH, viewportW, viewportH) {
+            if (decodedW > 0 && decodedH > 0 && viewportW.value > 0f && viewportH.value > 0f) {
+                val imgAspect = decodedH.toFloat() / decodedW.toFloat()
+                val screenAspect = viewportH.value / viewportW.value
+                imgAspect > screenAspect * 1.08f
+            } else false
+        }
+
+        if (isTallImage) {
+            // Long vertical image: fill width & scroll natively from top to bottom with full inertia!
+            val targetHeightDp = (viewportW.value * (decodedH.toFloat() / decodedW.toFloat())).dp
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(state = scrollState, enabled = scale <= 1.02f)
+                    .graphicsLayer(
+                        scaleX = scale,
+                        scaleY = scale,
+                        translationX = offset.x,
+                        translationY = offset.y
+                    )
+            ) {
+                AsyncImage(
+                    model = fullRequest,
+                    contentDescription = "长图原图预览",
+                    contentScale = ContentScale.FillWidth,
+                    onSuccess = { state ->
+                        val s = state.painter.intrinsicSize
+                        if (s.width > 0f && s.height > 0f) {
+                            decodedW = s.width.toInt()
+                            decodedH = s.height.toInt()
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(targetHeightDp)
+                )
+            }
+        } else {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center
+            ) {
+                AsyncImage(
+                    model = fullRequest,
+                    contentDescription = "大图预览",
+                    contentScale = ContentScale.Fit,
+                    onSuccess = { state ->
+                        val s = state.painter.intrinsicSize
+                        if (s.width > 0f && s.height > 0f) {
+                            decodedW = s.width.toInt()
+                            decodedH = s.height.toInt()
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer(
+                            scaleX = scale,
+                            scaleY = scale,
+                            translationX = offset.x,
+                            translationY = offset.y
+                        )
+                )
             }
         }
     }
