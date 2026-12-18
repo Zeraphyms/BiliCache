@@ -30,7 +30,8 @@ abstract class BiliDatabase : RoomDatabase() {
                     context.applicationContext,
                     BiliDatabase::class.java,
                     "bili_offline_cache.db"
-                ).fallbackToDestructiveMigration()
+                ).setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
+                    .fallbackToDestructiveMigration()
                     .build()
                     .also { INSTANCE = it }
             }

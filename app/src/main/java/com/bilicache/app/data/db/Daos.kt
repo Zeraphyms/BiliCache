@@ -170,6 +170,9 @@ interface MediaAssetDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(asset: MediaAssetEntity)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(assets: List<MediaAssetEntity>)
+
     @Query("SELECT COALESCE(SUM(sizeBytes), 0) FROM media_assets")
     suspend fun totalSizeBytes(): Long
 

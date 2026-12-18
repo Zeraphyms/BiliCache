@@ -323,6 +323,25 @@ fun ProfileScreen(container: AppContainer) {
                 SettingSwitch("默认缓存头像与表情包（全局去重）", settings.cacheAvatarsAndEmotes) { v ->
                     container.settingsStore.update { it.copy(cacheAvatarsAndEmotes = v) }
                 }
+                if (settings.cacheAvatarsAndEmotes) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(
+                            500 to "热评前500头像",
+                            0 to "全部头像",
+                            -1 to "仅表情"
+                        ).forEach { (limit, label) ->
+                            FilterChip(
+                                selected = settings.defaultHotAvatarLimit == limit,
+                                onClick = { container.settingsStore.update { it.copy(defaultHotAvatarLimit = limit) } },
+                                label = { Text(label, fontSize = 11.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    selectedLabelColor = BiliPink
+                                )
+                            )
+                        }
+                    }
+                }
                 SettingSwitch("默认启用防风控安全限速", settings.safeThrottle) { v ->
                     container.settingsStore.update { it.copy(safeThrottle = v) }
                 }

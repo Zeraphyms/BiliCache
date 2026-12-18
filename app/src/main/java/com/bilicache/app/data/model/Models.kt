@@ -169,6 +169,8 @@ data class CacheRequestOptions(
     val cacheSubReplies: Boolean = true,
     val cacheCommentImages: Boolean = true,
     val cacheAvatarsAndEmotes: Boolean = true,
+    /** 500 = cache top-500 hot + UP/pinned/high-like/picture avatars; 0 = all avatars; -1 = emotes/pictures only */
+    val hotAvatarLimit: Int = 500,
     val cacheDanmaku: Boolean = true,
     val safeThrottle: Boolean = true,
     val incrementalCommentsOnly: Boolean = false

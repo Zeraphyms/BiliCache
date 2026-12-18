@@ -252,6 +252,7 @@ fun CacheConfigBottomSheet(
     var cacheSubReplies by remember { mutableStateOf(defaultSettings.cacheSubReplies) }
     var cacheImages by remember { mutableStateOf(defaultSettings.cacheCommentImages) }
     var cacheAvatarsAndEmotes by remember { mutableStateOf(defaultSettings.cacheAvatarsAndEmotes) }
+    var hotAvatarLimit by remember { mutableIntStateOf(defaultSettings.defaultHotAvatarLimit) }
     var cacheDanmaku by remember { mutableStateOf(defaultSettings.cacheDanmaku) }
     var safeThrottle by remember { mutableStateOf(defaultSettings.safeThrottle) }
 
@@ -482,7 +483,27 @@ fun CacheConfigBottomSheet(
             Spacer(Modifier.height(8.dp))
             OptionSwitchRow("缓存全量楼中楼回复", "还原点击查看完整对话", cacheSubReplies) { cacheSubReplies = it }
             OptionSwitchRow("离线缓存评论配图", "断网可看原图九宫格", cacheImages) { cacheImages = it }
-            OptionSwitchRow("离线缓存头像与动静表情包", "全局去重，断网不裂图", cacheAvatarsAndEmotes) { cacheAvatarsAndEmotes = it }
+            OptionSwitchRow("离线缓存头像与动静表情包", "表情包全量缓存，大评论区可限制路人头像提速", cacheAvatarsAndEmotes) { cacheAvatarsAndEmotes = it }
+            if (cacheAvatarsAndEmotes) {
+                val avatarModes = listOf(
+                    500 to "热评前500头像(省流提速)",
+                    0 to "全部头像",
+                    -1 to "仅表情(不存头像)"
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    avatarModes.forEach { (limit, label) ->
+                        FilterChip(
+                            selected = hotAvatarLimit == limit,
+                            onClick = { hotAvatarLimit = limit },
+                            label = { Text(label, fontSize = 11.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                selectedLabelColor = BiliPink
+                            )
+                        )
+                    }
+                }
+            }
             OptionSwitchRow("同时缓存视频弹幕", "播放时可自由开关弹幕", cacheDanmaku) { cacheDanmaku = it }
             OptionSwitchRow("安全防风控限速", "抓取大评论区更稳妥", safeThrottle) { safeThrottle = it }
 
@@ -499,6 +520,7 @@ fun CacheConfigBottomSheet(
                             cacheSubReplies = cacheSubReplies,
                             cacheCommentImages = cacheImages,
                             cacheAvatarsAndEmotes = cacheAvatarsAndEmotes,
+                            hotAvatarLimit = hotAvatarLimit,
                             cacheDanmaku = cacheDanmaku,
                             safeThrottle = safeThrottle
                         )

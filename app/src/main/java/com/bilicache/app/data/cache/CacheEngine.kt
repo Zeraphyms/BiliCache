@@ -110,6 +110,7 @@ class CacheEngine(
             cacheSubReplies = settings.cacheSubReplies,
             cacheCommentImages = settings.cacheCommentImages,
             cacheAvatarsAndEmotes = settings.cacheAvatarsAndEmotes,
+            hotAvatarLimit = settings.defaultHotAvatarLimit,
             safeThrottle = settings.safeThrottle,
             incrementalCommentsOnly = true
         )
@@ -452,7 +453,8 @@ class CacheEngine(
             val assets = collectMediaAssets(
                 comments = comments,
                 includeAvatarsAndEmotes = options.cacheAvatarsAndEmotes,
-                includePictures = options.cacheCommentImages
+                includePictures = options.cacheCommentImages,
+                hotAvatarLimit = options.hotAvatarLimit
             )
             for ((rawUrl, type) in assets) {
                 val u = FormatUtils.normalizeHttps(rawUrl)
@@ -463,13 +465,18 @@ class CacheEngine(
             }
         }
 
-        // Launch 12 background image-CDN workers running in parallel with comment API crawling
+        // Launch 12 background image-CDN workers using deferred batched SQLite writes (eliminates DB write-lock contention!)
         val mediaWorkers = if (wantMedia) {
             List(12) {
                 launch(Dispatchers.IO) {
                     for ((url, type) in mediaChannel) {
                         if (runningJobs[bvid]?.isActive == false) break
-                        mediaCache.cacheAsset(url, type, useCompactAvatar = (type == "AVATAR"))
+                        mediaCache.cacheAsset(
+                            rawUrl = url,
+                            assetType = type,
+                            useCompactAvatar = (type == "AVATAR"),
+                            deferDbWrite = true
+                        )
                         mediaDone.incrementAndGet()
                     }
                 }
@@ -489,35 +496,33 @@ class CacheEngine(
                 preserveCompletedDbStatus = preserveCompletedDbStatus,
                 onCommentsPersisted = { persisted -> enqueueMediaForComments(persisted) }
             )
-
-            // Also backfill any media from previously cached comments (e.g. if resumed or incremental)
-            if (wantMedia) {
-                val allExisting = db.commentDao().getAllForOid(oid)
-                enqueueMediaForComments(allExisting)
-            }
         } finally {
             mediaChannel.close()
         }
 
-        // Drain remaining short tail of image-CDN downloads with live progress
-        if (wantMedia && mediaWorkers.isNotEmpty()) {
-            val monitorJob = launch(Dispatchers.IO) {
-                while (mediaWorkers.any { it.isActive }) {
-                    val tot = mediaTotal.get()
-                    val done = mediaDone.get()
-                    if (tot > 0 && done < tot) {
-                        val frac = commentEndProgress + (mediaEndProgress - commentEndProgress) * (done.toFloat() / tot).coerceIn(0f, 1f)
-                        val msg = "正在收尾本地化头像/表情/配图 ($done/$tot)..."
-                        updateLiveState(bvid, videoTitle, CacheStatus.DOWNLOADING_MEDIA, frac, msg)
-                        if (!preserveCompletedDbStatus) {
-                            db.videoDao().updateProgress(bvid, CacheStatus.DOWNLOADING_MEDIA.name, frac, msg)
+        // Drain remaining short tail of image-CDN downloads and flush batched DB writes once
+        try {
+            if (wantMedia && mediaWorkers.isNotEmpty()) {
+                val monitorJob = launch(Dispatchers.IO) {
+                    while (mediaWorkers.any { it.isActive }) {
+                        val tot = mediaTotal.get()
+                        val done = mediaDone.get()
+                        if (tot > 0 && done < tot) {
+                            val frac = commentEndProgress + (mediaEndProgress - commentEndProgress) * (done.toFloat() / tot).coerceIn(0f, 1f)
+                            val msg = "正在收尾本地化头像/表情/配图 ($done/$tot)..."
+                            updateLiveState(bvid, videoTitle, CacheStatus.DOWNLOADING_MEDIA, frac, msg)
+                            if (!preserveCompletedDbStatus) {
+                                db.videoDao().updateProgress(bvid, CacheStatus.DOWNLOADING_MEDIA.name, frac, msg)
+                            }
                         }
+                        delay(300L)
                     }
-                    delay(250L)
                 }
+                mediaWorkers.forEach { it.join() }
+                monitorJob.cancel()
             }
-            mediaWorkers.forEach { it.join() }
-            monitorJob.cancel()
+        } finally {
+            mediaCache.flushPendingAssets()
         }
 
         warningNote
@@ -545,6 +550,8 @@ class CacheEngine(
         var totalEstimate = existingVideo?.replyCountTotal?.coerceAtLeast(1) ?: 100
         var pageIndex = 0
         val maxMain = options.maxMainComments // 0 = unlimited
+        var estimatedStored = db.commentDao().countForOid(oid)
+        var lastDbSyncTimeMs = System.currentTimeMillis()
 
         updateLiveState(bvid, videoTitle, CacheStatus.DOWNLOADING_COMMENTS, startProgress, "正在高速抓取评论区...")
         if (!preserveCompletedDbStatus) {
@@ -611,9 +618,11 @@ class CacheEngine(
                 }
             }
 
+            var pageInsertedCount = 0
             if (batch.isNotEmpty()) {
                 db.commentDao().upsertAll(batch)
                 onCommentsPersisted(batch)
+                pageInsertedCount += batch.size
             }
 
             // Fetch full sub-replies (楼中楼) concurrently with bounded Semaphore + single batched SQLite write!
@@ -630,24 +639,37 @@ class CacheEngine(
                 if (subEntities.isNotEmpty()) {
                     db.commentDao().upsertAll(subEntities)
                     onCommentsPersisted(subEntities)
+                    pageInsertedCount += subEntities.size
                 }
             }
 
-            val totalStoredNow = db.commentDao().countForOid(oid)
+            // Use lightweight in-memory count between pages; reconcile exact COUNT(*) every 25 pages or at end
+            estimatedStored += pageInsertedCount
             nextOffset = page.nextOffset
+            val isStopping = page.isEnd || page.replies.isEmpty() || (maxMain > 0 && mainFetchedCount >= maxMain)
+            val nowMs = System.currentTimeMillis()
+            val shouldSyncDb = isStopping || pageIndex % 4 == 0 || (nowMs - lastDbSyncTimeMs) >= 1500L
+
+            if (isStopping || (pageIndex > 0 && pageIndex % 25 == 0)) {
+                estimatedStored = db.commentDao().countForOid(oid)
+            }
+
             val targetDenominator = if (maxMain > 0) minOf(maxMain, totalEstimate) else totalEstimate
             val ratio = (mainFetchedCount.toFloat() / targetDenominator.coerceAtLeast(1)).coerceIn(0f, 1f)
             val liveProgress = startProgress + (endProgress - startProgress) * ratio
-            val msg = "正在抓取评论区 · 已缓存 $totalStoredNow 条"
+            val msg = "正在抓取评论区 · 已缓存 $estimatedStored 条"
 
-            db.videoDao().updateCommentSync(
-                bvid = bvid,
-                count = totalStoredNow,
-                nextOffset = nextOffset,
-                complete = page.isEnd
-            )
-            if (!preserveCompletedDbStatus) {
-                db.videoDao().updateProgress(bvid, CacheStatus.DOWNLOADING_COMMENTS.name, liveProgress, msg)
+            if (shouldSyncDb) {
+                lastDbSyncTimeMs = nowMs
+                db.videoDao().updateCommentSync(
+                    bvid = bvid,
+                    count = estimatedStored,
+                    nextOffset = nextOffset,
+                    complete = page.isEnd
+                )
+                if (!preserveCompletedDbStatus) {
+                    db.videoDao().updateProgress(bvid, CacheStatus.DOWNLOADING_COMMENTS.name, liveProgress, msg)
+                }
             }
             updateLiveState(bvid, videoTitle, CacheStatus.DOWNLOADING_COMMENTS, liveProgress, msg)
 
@@ -782,13 +804,16 @@ class CacheEngine(
     private fun collectMediaAssets(
         comments: List<CachedCommentEntity>,
         includeAvatarsAndEmotes: Boolean,
-        includePictures: Boolean
+        includePictures: Boolean,
+        hotAvatarLimit: Int = 500
     ): List<Pair<String, String>> {
         val list = ArrayList<Pair<String, String>>()
         for (c in comments) {
             if (includeAvatarsAndEmotes) {
-                if (c.avatarUrl.isNotBlank()) list.add(c.avatarUrl to "AVATAR")
-                if (c.pendantUrl.isNotBlank()) list.add(c.pendantUrl to "PENDANT")
+                if (shouldCacheAvatar(c, hotAvatarLimit)) {
+                    if (c.avatarUrl.isNotBlank()) list.add(c.avatarUrl to "AVATAR")
+                    if (c.pendantUrl.isNotBlank()) list.add(c.pendantUrl to "PENDANT")
+                }
                 if (c.emotesJson.length > 2) {
                     runCatching {
                         val emotes = json.decodeFromString(emoteListSer, c.emotesJson)
@@ -808,5 +833,24 @@ class CacheEngine(
             }
         }
         return list
+    }
+
+    companion object {
+        /**
+         * Determines whether a comment's user avatar/pendant should be downloaded locally.
+         * - hotAvatarLimit == 0: download ALL avatars
+         * - hotAvatarLimit < 0: skip commenter avatars (emotes & comment pictures still downloaded)
+         * - hotAvatarLimit > 0: cache top N hot main comments + all UP/pinned/high-like/picture comments
+         */
+        internal fun shouldCacheAvatar(c: CachedCommentEntity, hotAvatarLimit: Int): Boolean {
+            if (hotAvatarLimit == 0) return true
+            if (hotAvatarLimit < 0) return false
+            return c.isTop ||
+                c.isUpOwner ||
+                c.isUpLiked ||
+                c.picturesJson.length > 2 ||
+                c.likeCount >= 20 ||
+                (c.rootRpid == 0L && c.hotOrder in 0 until hotAvatarLimit)
+        }
     }
 }

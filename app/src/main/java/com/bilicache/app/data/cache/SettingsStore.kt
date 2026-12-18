@@ -15,6 +15,7 @@ data class AppSettings(
     val cacheSubReplies: Boolean = true,
     val cacheCommentImages: Boolean = true,
     val cacheAvatarsAndEmotes: Boolean = true,
+    val defaultHotAvatarLimit: Int = 500,
     val cacheDanmaku: Boolean = true,
     val safeThrottle: Boolean = true,
     val showDanmakuByDefault: Boolean = true
@@ -36,6 +37,7 @@ class SettingsStore(context: Context) {
             cacheSubReplies = prefs.getBoolean("cacheSubReplies", true),
             cacheCommentImages = prefs.getBoolean("cacheCommentImages", true),
             cacheAvatarsAndEmotes = prefs.getBoolean("cacheAvatarsAndEmotes", true),
+            defaultHotAvatarLimit = prefs.getInt("defaultHotAvatarLimit", 500),
             cacheDanmaku = prefs.getBoolean("cacheDanmaku", true),
             safeThrottle = prefs.getBoolean("safeThrottle", true),
             showDanmakuByDefault = prefs.getBoolean("showDanmakuByDefault", true)
@@ -53,6 +55,7 @@ class SettingsStore(context: Context) {
             .putBoolean("cacheSubReplies", next.cacheSubReplies)
             .putBoolean("cacheCommentImages", next.cacheCommentImages)
             .putBoolean("cacheAvatarsAndEmotes", next.cacheAvatarsAndEmotes)
+            .putInt("defaultHotAvatarLimit", next.defaultHotAvatarLimit)
             .putBoolean("cacheDanmaku", next.cacheDanmaku)
             .putBoolean("safeThrottle", next.safeThrottle)
             .putBoolean("showDanmakuByDefault", next.showDanmakuByDefault)

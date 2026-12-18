@@ -12,7 +12,9 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -20,6 +22,7 @@ import okhttp3.Request
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 
 class MediaCacheManager(
@@ -32,11 +35,40 @@ class MediaCacheManager(
     val videosDir: File = File(rootCacheDir, "videos").apply { mkdirs() }
 
     private val memoryIndex = ConcurrentHashMap<String, String>()
+    private val pendingDbWrites = ConcurrentLinkedQueue<MediaAssetEntity>()
+    private val pendingCount = AtomicInteger(0)
+    private val flushMutex = Mutex()
+
     private val _mediaVersion = MutableStateFlow(0)
     val mediaVersion: StateFlow<Int> = _mediaVersion.asStateFlow()
 
     companion object {
         private const val MISS_SENTINEL = ""
+        private const val DB_BATCH_FLUSH_SIZE = 80
+
+        fun sha256Prefix(input: String): String {
+            val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+            return bytes.joinToString("") { "%02x".format(it) }.take(32)
+        }
+
+        fun guessExtension(url: String): String {
+            val clean = url.substringBefore('?').substringBefore('@')
+            val ext = clean.substringAfterLast('.', "").lowercase()
+            return if (ext in setOf("jpg", "jpeg", "png", "webp", "gif", "avif")) ext else "img"
+        }
+
+        /**
+         * Two-level 256-bucket path (`media/ab/abcdef...ext`) prevents Android ext4/f2fs
+         * directory slowdown when caching 10,000+ comment avatars/images.
+         */
+        fun resolveShardedFile(mediaDir: File, hash: String, ext: String): File {
+            val bucket = hash.take(2)
+            return File(File(mediaDir, bucket), "$hash.$ext")
+        }
+
+        fun resolveLegacyFlatFile(mediaDir: File, hash: String, ext: String): File {
+            return File(mediaDir, "$hash.$ext")
+        }
     }
 
     suspend fun preloadIndex() = withContext(Dispatchers.IO) {
@@ -51,8 +83,8 @@ class MediaCacheManager(
     }
 
     /**
-     * Fast O(1) lookup with both hit and miss memoization so LazyColumn scrolling
-     * never repeats File.exists() / SHA-256 disk checks on the Main Thread.
+     * Fast O(1) lookup with hit & miss memoization and backwards-compatible lookup across
+     * both 256-bucket sharded files and legacy flat files.
      */
     fun getCachedPath(url: String?): String? {
         val normalized = FormatUtils.normalizeHttps(url)
@@ -61,15 +93,20 @@ class MediaCacheManager(
         if (indexed != null) {
             return indexed.ifEmpty { null }
         }
-        // Deterministic one-time disk fallback (covers cold-start race before preloadIndex finishes)
-        val candidate = File(mediaDir, "${sha256(normalized)}.${guessExtension(normalized)}")
-        return if (candidate.exists() && candidate.length() > 0L) {
-            memoryIndex[normalized] = candidate.absolutePath
-            candidate.absolutePath
-        } else {
-            memoryIndex[normalized] = MISS_SENTINEL
-            null
+        val hash = sha256Prefix(normalized)
+        val ext = guessExtension(normalized)
+        val sharded = resolveShardedFile(mediaDir, hash, ext)
+        if (sharded.exists() && sharded.length() > 0L) {
+            memoryIndex[normalized] = sharded.absolutePath
+            return sharded.absolutePath
         }
+        val legacy = resolveLegacyFlatFile(mediaDir, hash, ext)
+        if (legacy.exists() && legacy.length() > 0L) {
+            memoryIndex[normalized] = legacy.absolutePath
+            return legacy.absolutePath
+        }
+        memoryIndex[normalized] = MISS_SENTINEL
+        return null
     }
 
     fun getVideoDir(bvid: String, cid: Long): File {
@@ -83,33 +120,21 @@ class MediaCacheManager(
     suspend fun cacheAsset(
         rawUrl: String,
         assetType: String,
-        useCompactAvatar: Boolean = false
+        useCompactAvatar: Boolean = false,
+        deferDbWrite: Boolean = false
     ): String? = withContext(Dispatchers.IO) {
         val url = FormatUtils.normalizeHttps(rawUrl)
         if (url.isBlank()) return@withContext null
 
-        // 1. Check in-memory / DB deduplication cache
+        // 1. Check in-memory / disk deduplication cache (both sharded and legacy flat)
         getCachedPath(url)?.let { return@withContext it }
-        mediaAssetDao.getByUrl(url)?.let { entity ->
-            if (File(entity.localPath).exists()) {
-                memoryIndex[url] = entity.localPath
-                return@withContext entity.localPath
-            }
-        }
 
-        // 2. Determine filename by SHA-256 of canonical URL
-        val hash = sha256(url)
+        val hash = sha256Prefix(url)
         val ext = guessExtension(url)
-        val targetFile = File(mediaDir, "$hash.$ext")
-        if (targetFile.exists() && targetFile.length() > 0L) {
-            memoryIndex[url] = targetFile.absolutePath
-            mediaAssetDao.upsert(
-                MediaAssetEntity(url = url, localPath = targetFile.absolutePath, assetType = assetType, sizeBytes = targetFile.length())
-            )
-            return@withContext targetFile.absolutePath
-        }
+        val targetFile = resolveShardedFile(mediaDir, hash, ext)
+        targetFile.parentFile?.mkdirs()
 
-        // 3. Download (use compact webp suffix for avatars if possible, fallback to full URL)
+        // 2. Download (compact webp suffix for avatars, fallback to raw URL)
         val downloadUrls = if (useCompactAvatar && !url.contains('@') && !url.endsWith(".gif", ignoreCase = true)) {
             listOf("$url@128w_128h.webp", url)
         } else {
@@ -120,23 +145,49 @@ class MediaCacheManager(
             val ok = downloadSmallFile(candidate, targetFile)
             if (ok && targetFile.exists() && targetFile.length() > 0L) {
                 memoryIndex[url] = targetFile.absolutePath
-                mediaAssetDao.upsert(
-                    MediaAssetEntity(
-                        url = url,
-                        localPath = targetFile.absolutePath,
-                        assetType = assetType,
-                        sizeBytes = targetFile.length()
-                    )
+                val entity = MediaAssetEntity(
+                    url = url,
+                    localPath = targetFile.absolutePath,
+                    assetType = assetType,
+                    sizeBytes = targetFile.length()
                 )
+                if (deferDbWrite) {
+                    pendingDbWrites.add(entity)
+                    if (pendingCount.incrementAndGet() >= DB_BATCH_FLUSH_SIZE) {
+                        flushPendingAssets()
+                    }
+                } else {
+                    mediaAssetDao.upsert(entity)
+                }
                 return@withContext targetFile.absolutePath
             }
         }
         null
     }
 
+    /**
+     * Flushes buffered MediaAssetEntity records into SQLite in a single batched transaction,
+     * eliminating write-lock contention when 12 concurrent CDN workers download thousands of assets.
+     */
+    suspend fun flushPendingAssets() = withContext(Dispatchers.IO) {
+        if (pendingDbWrites.isEmpty()) return@withContext
+        flushMutex.withLock {
+            val batch = ArrayList<MediaAssetEntity>(DB_BATCH_FLUSH_SIZE)
+            while (true) {
+                val item = pendingDbWrites.poll() ?: break
+                batch.add(item)
+            }
+            pendingCount.set(0)
+            if (batch.isNotEmpty()) {
+                mediaAssetDao.upsertAll(batch)
+                _mediaVersion.value += 1
+            }
+        }
+    }
+
     suspend fun cacheAssetBatch(
-        items: List<Pair<String, String>>, // url to assetType
-        maxConcurrency: Int = 6,
+        items: List<Pair<String, String>>,
+        maxConcurrency: Int = 12,
         isCancelled: () -> Boolean = { false },
         onProgress: suspend (completed: Int, total: Int) -> Unit = { _, _ -> }
     ) = coroutineScope {
@@ -159,15 +210,15 @@ class MediaCacheManager(
                 if (isCancelled()) return@async
                 sem.withPermit {
                     if (isCancelled()) return@withPermit
-                    cacheAsset(url, type, useCompactAvatar = (type == "AVATAR"))
+                    cacheAsset(url, type, useCompactAvatar = (type == "AVATAR"), deferDbWrite = true)
                     val c = done.incrementAndGet()
-                    if (c % 20 == 0 || c == total) {
-                        _mediaVersion.value += 1
+                    if (c % 25 == 0 || c == total) {
                         onProgress(c, total)
                     }
                 }
             }
         }.awaitAll()
+        flushPendingAssets()
     }
 
     private fun downloadSmallFile(url: String, target: File): Boolean {
@@ -203,19 +254,11 @@ class MediaCacheManager(
     }
 
     suspend fun clearAllMediaAssets() = withContext(Dispatchers.IO) {
-        mediaDir.listFiles()?.forEach { it.delete() }
+        pendingDbWrites.clear()
+        pendingCount.set(0)
+        mediaDir.listFiles()?.forEach { it.deleteRecursively() }
         memoryIndex.clear()
         mediaAssetDao.deleteAll()
-    }
-
-    private fun sha256(input: String): String {
-        val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
-        return bytes.joinToString("") { "%02x".format(it) }.take(32)
-    }
-
-    private fun guessExtension(url: String): String {
-        val clean = url.substringBefore('?').substringBefore('@')
-        val ext = clean.substringAfterLast('.', "").lowercase()
-        return if (ext in setOf("jpg", "jpeg", "png", "webp", "gif", "avif")) ext else "img"
+        _mediaVersion.value += 1
     }
 }
