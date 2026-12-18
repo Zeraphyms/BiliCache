@@ -74,6 +74,11 @@ interface VideoDao {
     suspend fun deletePagesForVideo(bvid: String)
 }
 
+data class RootReplyCount(
+    val rootRpid: Long,
+    val cnt: Int
+)
+
 @Dao
 interface CommentDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -87,6 +92,11 @@ interface CommentDao {
 
     @Query("SELECT COUNT(*) FROM cached_comments WHERE oid = :oid AND rootRpid = :rootRpid")
     suspend fun countSubReplies(oid: Long, rootRpid: Long): Int
+
+    @Query(
+        "SELECT rootRpid, COUNT(*) AS cnt FROM cached_comments WHERE oid = :oid AND rootRpid IN (:rootRpids) GROUP BY rootRpid"
+    )
+    suspend fun countSubRepliesBatch(oid: Long, rootRpids: List<Long>): List<RootReplyCount>
 
     @Query(
         """

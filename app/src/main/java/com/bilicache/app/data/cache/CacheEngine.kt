@@ -15,12 +15,18 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
@@ -28,8 +34,9 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.random.Random
+import java.util.concurrent.atomic.AtomicInteger
 
 data class ActiveTaskState(
     val bvid: String,
@@ -150,41 +157,23 @@ class CacheEngine(
         try {
             // Pure incremental comment update on an already-cached video:
             // NEVER overwrite local title/desc/cover/status even if Bilibili deleted or replaced the original video!
-            if (preserveCompletedState && existingBeforeStart != null) {
+            if (preserveCompletedState) {
+                val baseVideo = existingBeforeStart!!
                 updateLiveState(bvid, videoTitle, CacheStatus.DOWNLOADING_COMMENTS, 0.05f, "正在联网增量更新评论区...")
-                val commentWarn = crawlComments(
+                val commentWarn = crawlCommentsWithPipelinedMedia(
                     bvid = bvid,
-                    oid = existingBeforeStart.aid,
-                    upMid = existingBeforeStart.ownerMid,
+                    oid = baseVideo.aid,
+                    upMid = baseVideo.ownerMid,
                     videoTitle = videoTitle,
                     options = options,
-                    startProgress = 0.05f,
-                    endProgress = 0.72f,
+                    commentStartProgress = 0.05f,
+                    commentEndProgress = 0.85f,
+                    mediaEndProgress = 0.99f,
                     preserveCompletedDbStatus = true
                 )
 
-                if (options.cacheAvatarsAndEmotes || options.cacheCommentImages) {
-                    val allComments = db.commentDao().getAllForOid(existingBeforeStart.aid)
-                    val assets = collectMediaAssets(
-                        comments = allComments,
-                        includeAvatarsAndEmotes = options.cacheAvatarsAndEmotes,
-                        includePictures = options.cacheCommentImages
-                    )
-                    if (assets.isNotEmpty()) {
-                        updateLiveState(bvid, videoTitle, CacheStatus.DOWNLOADING_MEDIA, 0.72f, "正在补充缓存新评论表情/头像/配图 (0/${assets.size})...")
-                        mediaCache.cacheAssetBatch(
-                            items = assets,
-                            maxConcurrency = 6,
-                            isCancelled = { runningJobs[bvid]?.isActive == false }
-                        ) { done, total ->
-                            val pct = if (total > 0) 0.72f + 0.27f * (done.toFloat() / total) else 0.99f
-                            updateLiveState(bvid, videoTitle, CacheStatus.DOWNLOADING_MEDIA, pct, "正在本地化新评论资源 ($done/$total)...")
-                        }
-                    }
-                }
-
-                val totalCachedComments = db.commentDao().countForOid(existingBeforeStart.aid)
-                val latest = db.videoDao().getVideo(bvid) ?: existingBeforeStart
+                val totalCachedComments = db.commentDao().countForOid(baseVideo.aid)
+                val latest = db.videoDao().getVideo(bvid) ?: baseVideo
                 val doneMessage = if (commentWarn != null) {
                     "已保留本地缓存 · 共 $totalCachedComments 条评论 ($commentWarn)"
                 } else {
@@ -373,45 +362,22 @@ class CacheEngine(
                 )
             }
 
-            // Stage 2: Full Comment Section Crawling (Main + Pinned + Sub-Replies)
+            // Stage 2 + 3 (Pipelined!): Crawl comments concurrently while 12 background CDN workers cache avatars/emotes/pictures in parallel!
             val commentStartProgress = if (options.incrementalCommentsOnly) 0.05f else 0.50f
-            val commentEndProgress = if (options.incrementalCommentsOnly) 0.72f else 0.82f
+            val commentEndProgress = if (options.incrementalCommentsOnly) 0.85f else 0.90f
             val mediaEndProgress = 0.99f
 
-            val commentWarn = crawlComments(
+            val commentWarn = crawlCommentsWithPipelinedMedia(
                 bvid = bvid,
                 oid = remoteInfo.aid,
                 upMid = remoteInfo.ownerMid,
                 videoTitle = videoTitle,
                 options = options,
-                startProgress = commentStartProgress,
-                endProgress = commentEndProgress
+                commentStartProgress = commentStartProgress,
+                commentEndProgress = commentEndProgress,
+                mediaEndProgress = mediaEndProgress,
+                preserveCompletedDbStatus = false
             )
-
-            // Stage 3: Cache all referenced avatars, pendants, emotes, and comment pictures locally
-            if (options.cacheAvatarsAndEmotes || options.cacheCommentImages) {
-                val allComments = db.commentDao().getAllForOid(remoteInfo.aid)
-                val assets = collectMediaAssets(
-                    comments = allComments,
-                    includeAvatarsAndEmotes = options.cacheAvatarsAndEmotes,
-                    includePictures = options.cacheCommentImages
-                )
-                if (assets.isNotEmpty()) {
-                    val startP = commentEndProgress
-                    val spanP = mediaEndProgress - startP
-                    updateLiveState(bvid, videoTitle, CacheStatus.DOWNLOADING_MEDIA, startP, "正在缓存头像/表情/评论配图 (0/${assets.size})...")
-                    mediaCache.cacheAssetBatch(
-                        items = assets,
-                        maxConcurrency = 6,
-                        isCancelled = { runningJobs[bvid]?.isActive == false }
-                    ) { done, total ->
-                        val pct = if (total > 0) startP + spanP * (done.toFloat() / total) else mediaEndProgress
-                        val msg = "正在本地化表情/头像/配图 ($done/$total)..."
-                        updateLiveState(bvid, videoTitle, CacheStatus.DOWNLOADING_MEDIA, pct, msg)
-                        db.videoDao().updateProgress(bvid, CacheStatus.DOWNLOADING_MEDIA.name, pct, msg)
-                    }
-                }
-            }
 
             val totalCachedComments = db.commentDao().countForOid(remoteInfo.aid)
             val finalSize = mediaCache.calculateDirectorySize(File(mediaCache.videosDir, bvid))
@@ -438,9 +404,10 @@ class CacheEngine(
             throw ce
         } catch (e: Exception) {
             val msg = e.message ?: "缓存失败，请重试"
-            if (preserveCompletedState && existingBeforeStart != null) {
+            if (preserveCompletedState) {
+                val baseVideo = existingBeforeStart!!
                 // Keep completed video 100% intact and playable even if remote video was deleted or offline
-                val totalComments = db.commentDao().countForOid(existingBeforeStart.aid)
+                val totalComments = db.commentDao().countForOid(baseVideo.aid)
                 db.videoDao().updateProgress(
                     bvid = bvid,
                     status = CacheStatus.COMPLETED.name,
@@ -454,6 +421,107 @@ class CacheEngine(
         }
     }
 
+    /**
+     * Pipelined comment crawler + 12-worker background CDN media downloader:
+     * - Crawls main comments sequentially (cursor) with adaptive pacing
+     * - Crawls sub-replies (楼中楼) concurrently via bounded Semaphore (3 safe / 6 fast)
+     * - Batches SQLite writes once per main page instead of per-thread
+     * - Streams newly discovered avatars/emotes/pictures into 12 parallel CDN workers immediately
+     *   so media caching finishes nearly simultaneously with comment crawling!
+     */
+    private suspend fun crawlCommentsWithPipelinedMedia(
+        bvid: String,
+        oid: Long,
+        upMid: Long,
+        videoTitle: String,
+        options: CacheRequestOptions,
+        commentStartProgress: Float,
+        commentEndProgress: Float,
+        mediaEndProgress: Float,
+        preserveCompletedDbStatus: Boolean
+    ): String? = coroutineScope {
+        val wantMedia = options.cacheAvatarsAndEmotes || options.cacheCommentImages
+        val mediaChannel = Channel<Pair<String, String>>(Channel.UNLIMITED)
+        val seenUrls = ConcurrentHashMap.newKeySet<String>()
+        val mediaTotal = AtomicInteger(0)
+        val mediaDone = AtomicInteger(0)
+
+        fun enqueueMediaForComments(comments: List<CachedCommentEntity>) {
+            if (!wantMedia || comments.isEmpty()) return
+            val assets = collectMediaAssets(
+                comments = comments,
+                includeAvatarsAndEmotes = options.cacheAvatarsAndEmotes,
+                includePictures = options.cacheCommentImages
+            )
+            for ((rawUrl, type) in assets) {
+                val u = FormatUtils.normalizeHttps(rawUrl)
+                if (u.isNotBlank() && mediaCache.getCachedPath(u) == null && seenUrls.add(u)) {
+                    mediaTotal.incrementAndGet()
+                    mediaChannel.trySend(u to type)
+                }
+            }
+        }
+
+        // Launch 12 background image-CDN workers running in parallel with comment API crawling
+        val mediaWorkers = if (wantMedia) {
+            List(12) {
+                launch(Dispatchers.IO) {
+                    for ((url, type) in mediaChannel) {
+                        if (runningJobs[bvid]?.isActive == false) break
+                        mediaCache.cacheAsset(url, type, useCompactAvatar = (type == "AVATAR"))
+                        mediaDone.incrementAndGet()
+                    }
+                }
+            }
+        } else emptyList()
+
+        val warningNote: String?
+        try {
+            warningNote = crawlComments(
+                bvid = bvid,
+                oid = oid,
+                upMid = upMid,
+                videoTitle = videoTitle,
+                options = options,
+                startProgress = commentStartProgress,
+                endProgress = commentEndProgress,
+                preserveCompletedDbStatus = preserveCompletedDbStatus,
+                onCommentsPersisted = { persisted -> enqueueMediaForComments(persisted) }
+            )
+
+            // Also backfill any media from previously cached comments (e.g. if resumed or incremental)
+            if (wantMedia) {
+                val allExisting = db.commentDao().getAllForOid(oid)
+                enqueueMediaForComments(allExisting)
+            }
+        } finally {
+            mediaChannel.close()
+        }
+
+        // Drain remaining short tail of image-CDN downloads with live progress
+        if (wantMedia && mediaWorkers.isNotEmpty()) {
+            val monitorJob = launch(Dispatchers.IO) {
+                while (mediaWorkers.any { it.isActive }) {
+                    val tot = mediaTotal.get()
+                    val done = mediaDone.get()
+                    if (tot > 0 && done < tot) {
+                        val frac = commentEndProgress + (mediaEndProgress - commentEndProgress) * (done.toFloat() / tot).coerceIn(0f, 1f)
+                        val msg = "正在收尾本地化头像/表情/配图 ($done/$tot)..."
+                        updateLiveState(bvid, videoTitle, CacheStatus.DOWNLOADING_MEDIA, frac, msg)
+                        if (!preserveCompletedDbStatus) {
+                            db.videoDao().updateProgress(bvid, CacheStatus.DOWNLOADING_MEDIA.name, frac, msg)
+                        }
+                    }
+                    delay(250L)
+                }
+            }
+            mediaWorkers.forEach { it.join() }
+            monitorJob.cancel()
+        }
+
+        warningNote
+    }
+
     private suspend fun crawlComments(
         bvid: String,
         oid: Long,
@@ -462,9 +530,13 @@ class CacheEngine(
         options: CacheRequestOptions,
         startProgress: Float,
         endProgress: Float,
-        preserveCompletedDbStatus: Boolean = false
+        preserveCompletedDbStatus: Boolean = false,
+        onCommentsPersisted: (List<CachedCommentEntity>) -> Unit = {}
     ): String? {
         var warningNote: String? = null
+        val rate = AdaptiveRateController(safeMode = options.safeThrottle)
+        val subSem = Semaphore(rate.subReplyConcurrency)
+
         val existingVideo = db.videoDao().getVideo(bvid)
         var nextOffset = if (options.incrementalCommentsOnly) "" else existingVideo?.commentNextOffset.orEmpty()
         var mainFetchedCount = if (options.incrementalCommentsOnly) 0 else db.commentDao().countMainForOid(oid)
@@ -473,18 +545,20 @@ class CacheEngine(
         var pageIndex = 0
         val maxMain = options.maxMainComments // 0 = unlimited
 
-        updateLiveState(bvid, videoTitle, CacheStatus.DOWNLOADING_COMMENTS, startProgress, "正在抓取评论区...")
+        updateLiveState(bvid, videoTitle, CacheStatus.DOWNLOADING_COMMENTS, startProgress, "正在高速抓取评论区...")
         if (!preserveCompletedDbStatus) {
-            db.videoDao().updateProgress(bvid, CacheStatus.DOWNLOADING_COMMENTS.name, startProgress, "正在抓取评论区...")
+            db.videoDao().updateProgress(bvid, CacheStatus.DOWNLOADING_COMMENTS.name, startProgress, "正在高速抓取评论区...")
         }
 
         while (true) {
             val page = try {
-                api.fetchMainComments(oid = oid, mode = options.commentMode, nextOffset = nextOffset)
+                val resp = api.fetchMainComments(oid = oid, mode = options.commentMode, nextOffset = nextOffset)
+                rate.onSuccess()
+                resp
             } catch (e: BiliApiException) {
-                if (e.code == 412 || e.code == -352) {
-                    // Wait once and retry gracefully before preserving progress
-                    delay(3500L)
+                if (e.code == 412 || e.code == -352 || e.code == -509) {
+                    val cooldown = rate.onRiskHit()
+                    delay(cooldown)
                     val retried = runCatching {
                         api.fetchMainComments(oid = oid, mode = options.commentMode, nextOffset = nextOffset)
                     }.getOrNull()
@@ -492,6 +566,7 @@ class CacheEngine(
                         warningNote = "触发风控已保留已抓评论"
                         break
                     }
+                    rate.onSuccess()
                     retried
                 } else if (e.code in setOf(-404, 12002, 12061, 62002, 62004)) {
                     warningNote = if (e.code == 12002) "原视频评论区已关闭" else "原视频已被删除或下架，已完整保留本地历史评论"
@@ -537,33 +612,23 @@ class CacheEngine(
 
             if (batch.isNotEmpty()) {
                 db.commentDao().upsertAll(batch)
+                onCommentsPersisted(batch)
             }
 
-            // Fetch full sub-replies (楼中楼) for main comments on this page
-            for (rootComment in rootsNeedingSubReplies) {
-                val alreadySubs = db.commentDao().countSubReplies(oid, rootComment.rpid)
-                if (alreadySubs >= rootComment.rcount && !options.incrementalCommentsOnly) continue
-
-                var subPage = 1
-                var subFetched = 0
-                val maxSubPages = 25 // up to 500 sub-replies per single thread to stay fast & safe
-                while (subPage <= maxSubPages) {
-                    throttleDelay(options.safeThrottle, isSubReply = true)
-                    val sr = runCatching {
-                        api.fetchSubReplies(
-                            oid = oid,
-                            rootRpid = rootComment.rpid,
-                            page = subPage,
-                            pageSize = 20,
-                            upMid = upMid
-                        )
-                    }.getOrNull() ?: break
-
-                    if (sr.replies.isEmpty()) break
-                    db.commentDao().upsertAll(sr.replies.map { it.toEntity(hotOrder = Int.MAX_VALUE) })
-                    subFetched += sr.replies.size
-                    if (subPage * sr.pageSize >= sr.totalCount || sr.replies.size < 20) break
-                    subPage++
+            // Fetch full sub-replies (楼中楼) concurrently with bounded Semaphore + single batched SQLite write!
+            if (rootsNeedingSubReplies.isNotEmpty()) {
+                val subEntities = fetchSubRepliesConcurrently(
+                    bvid = bvid,
+                    oid = oid,
+                    upMid = upMid,
+                    roots = rootsNeedingSubReplies,
+                    incremental = options.incrementalCommentsOnly,
+                    rate = rate,
+                    semaphore = subSem
+                )
+                if (subEntities.isNotEmpty()) {
+                    db.commentDao().upsertAll(subEntities)
+                    onCommentsPersisted(subEntities)
                 }
             }
 
@@ -592,7 +657,7 @@ class CacheEngine(
                 break
             }
 
-            throttleDelay(options.safeThrottle, isSubReply = false)
+            rate.awaitPacing(isSubReply = false)
         }
 
         // Detect guest mode limit (only <=3 comments returned despite large comment section)
@@ -603,13 +668,79 @@ class CacheEngine(
         return warningNote
     }
 
-    private suspend fun throttleDelay(safeThrottle: Boolean, isSubReply: Boolean) {
-        val ms = if (safeThrottle) {
-            if (isSubReply) Random.nextLong(450L, 950L) else Random.nextLong(900L, 1650L)
-        } else {
-            if (isSubReply) Random.nextLong(200L, 450L) else Random.nextLong(350L, 700L)
+    private suspend fun fetchSubRepliesConcurrently(
+        bvid: String,
+        oid: Long,
+        upMid: Long,
+        roots: List<RemoteComment>,
+        incremental: Boolean,
+        rate: AdaptiveRateController,
+        semaphore: Semaphore
+    ): List<CachedCommentEntity> = coroutineScope {
+        // Single batch query to skip already-complete threads
+        val existingCounts = if (!incremental) {
+            db.commentDao().countSubRepliesBatch(oid, roots.map { it.rpid })
+                .associate { it.rootRpid to it.cnt }
+        } else emptyMap()
+
+        val targets = roots.filter { r ->
+            incremental || (existingCounts[r.rpid] ?: 0) < r.rcount
         }
-        delay(ms)
+        if (targets.isEmpty()) return@coroutineScope emptyList()
+
+        val collected = Collections.synchronizedList(ArrayList<CachedCommentEntity>())
+        val maxSubPages = 25 // up to 500 sub-replies per single thread
+
+        suspend fun fetchOneSubPage(rootRpid: Long, pageNum: Int): com.bilicache.app.data.model.SubReplyPage? {
+            if (runningJobs[bvid]?.isActive == false) return null
+            return semaphore.withPermit {
+                if (runningJobs[bvid]?.isActive == false) return@withPermit null
+                rate.awaitPacing(isSubReply = true)
+                try {
+                    val sr = api.fetchSubReplies(
+                        oid = oid,
+                        rootRpid = rootRpid,
+                        page = pageNum,
+                        pageSize = 20,
+                        upMid = upMid
+                    )
+                    rate.onSuccess()
+                    sr
+                } catch (e: BiliApiException) {
+                    if (e.code == 412 || e.code == -352 || e.code == -509) {
+                        val cooldown = rate.onRiskHit()
+                        delay(cooldown)
+                        runCatching {
+                            api.fetchSubReplies(oid = oid, rootRpid = rootRpid, page = pageNum, pageSize = 20, upMid = upMid)
+                        }.onSuccess { rate.onSuccess() }.getOrNull()
+                    } else null
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        }
+
+        targets.map { rootComment ->
+            async(Dispatchers.IO) {
+                val p1 = fetchOneSubPage(rootComment.rpid, 1) ?: return@async
+                if (p1.replies.isEmpty()) return@async
+                p1.replies.forEach { collected.add(it.toEntity(hotOrder = Int.MAX_VALUE)) }
+
+                val pageSize = p1.pageSize.coerceAtLeast(20)
+                val totalPages = ((p1.totalCount + pageSize - 1) / pageSize).coerceAtMost(maxSubPages)
+                if (totalPages > 1 && p1.replies.size >= 15) {
+                    // Fan out remaining pages of this thread concurrently through the SAME bounded semaphore!
+                    (2..totalPages).map { pn ->
+                        async(Dispatchers.IO) {
+                            val sr = fetchOneSubPage(rootComment.rpid, pn) ?: return@async
+                            sr.replies.forEach { collected.add(it.toEntity(hotOrder = Int.MAX_VALUE)) }
+                        }
+                    }.awaitAll()
+                }
+            }
+        }.awaitAll()
+
+        collected
     }
 
     private fun RemoteComment.toEntity(hotOrder: Int): CachedCommentEntity {
