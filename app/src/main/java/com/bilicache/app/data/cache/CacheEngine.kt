@@ -27,13 +27,10 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
-import okhttp3.Request
 import java.io.File
-import java.io.FileOutputStream
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -58,6 +55,7 @@ class CacheEngine(
     private val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
     private val emoteListSer = ListSerializer(com.bilicache.app.data.model.CommentEmote.serializer())
     private val pictureListSer = ListSerializer(com.bilicache.app.data.model.CommentPicture.serializer())
+    private val rangeDownloader = ParallelRangeDownloader(httpClient = httpClient, concurrency = 6)
 
     private val runningJobs = ConcurrentHashMap<String, Job>()
     private val savedOptions = ConcurrentHashMap<String, CacheRequestOptions>()
@@ -279,44 +277,47 @@ class CacheEngine(
                         File(cidDir, "audio.m4s")
                     } else null
 
-                    // Download video stream with HTTP Range resume
-                    downloadFileResumable(
-                        primaryUrl = playInfo.videoUrl,
-                        backupUrls = playInfo.videoBackupUrls,
-                        targetFile = videoFile,
-                        referer = "https://www.bilibili.com/video/$bvid"
-                    ) { pct, speed ->
-                        val totalPct = baseProgress + sliceSpan * (if (audioFile != null) pct * 0.78f else pct * 0.92f)
-                        val msg = "${pageLabel}缓存视频 ${playInfo.qualityDesc} (${(pct * 100).toInt()}%) · ${FormatUtils.formatBytes(speed)}/s"
-                        updateLiveState(bvid, videoTitle, CacheStatus.DOWNLOADING_VIDEO, totalPct, msg, speed)
-                        db.videoDao().updateProgress(bvid, CacheStatus.DOWNLOADING_VIDEO.name, totalPct, msg)
-                    }
+                    // Download video (6-shard parallel Range + smart non-PCDN ranking), audio, and danmaku concurrently!
+                    var dmPath = ""
+                    coroutineScope {
+                        val audioDeferred = if (audioFile != null && !playInfo.audioUrl.isNullOrBlank()) {
+                            async(Dispatchers.IO) {
+                                rangeDownloader.download(
+                                    primaryUrl = playInfo.audioUrl,
+                                    backupUrls = playInfo.audioBackupUrls,
+                                    targetFile = audioFile,
+                                    referer = "https://www.bilibili.com/video/$bvid"
+                                )
+                            }
+                        } else null
 
-                    // Download audio stream if DASH
-                    if (audioFile != null && !playInfo.audioUrl.isNullOrBlank()) {
-                        downloadFileResumable(
-                            primaryUrl = playInfo.audioUrl,
-                            backupUrls = playInfo.audioBackupUrls,
-                            targetFile = audioFile,
+                        val danmakuDeferred = if (options.cacheDanmaku) {
+                            async(Dispatchers.IO) {
+                                val dmFile = File(cidDir, "danmaku.xml")
+                                runCatching {
+                                    val xml = api.fetchDanmakuXml(cid)
+                                    if (xml.isNotBlank()) {
+                                        dmFile.writeText(xml, Charsets.UTF_8)
+                                        dmFile.absolutePath
+                                    } else ""
+                                }.getOrDefault("")
+                            }
+                        } else null
+
+                        rangeDownloader.download(
+                            primaryUrl = playInfo.videoUrl,
+                            backupUrls = playInfo.videoBackupUrls,
+                            targetFile = videoFile,
                             referer = "https://www.bilibili.com/video/$bvid"
                         ) { pct, speed ->
-                            val totalPct = baseProgress + sliceSpan * (0.78f + pct * 0.16f)
-                            val msg = "${pageLabel}缓存音频流 (${(pct * 100).toInt()}%) · ${FormatUtils.formatBytes(speed)}/s"
+                            val totalPct = baseProgress + sliceSpan * (pct * 0.94f)
+                            val msg = "${pageLabel}高速缓存 ${playInfo.qualityDesc} (${(pct * 100).toInt()}%) · ${FormatUtils.formatBytes(speed)}/s"
                             updateLiveState(bvid, videoTitle, CacheStatus.DOWNLOADING_VIDEO, totalPct, msg, speed)
+                            db.videoDao().updateProgress(bvid, CacheStatus.DOWNLOADING_VIDEO.name, totalPct, msg)
                         }
-                    }
 
-                    // Download danmaku XML
-                    var dmPath = ""
-                    if (options.cacheDanmaku) {
-                        val dmFile = File(cidDir, "danmaku.xml")
-                        runCatching {
-                            val xml = api.fetchDanmakuXml(cid)
-                            if (xml.isNotBlank()) {
-                                dmFile.writeText(xml, Charsets.UTF_8)
-                                dmPath = dmFile.absolutePath
-                            }
-                        }
+                        audioDeferred?.await()
+                        dmPath = danmakuDeferred?.await().orEmpty()
                     }
 
                     val pageBytes = videoFile.length() + (audioFile?.length() ?: 0L) +
@@ -807,93 +808,5 @@ class CacheEngine(
             }
         }
         return list
-    }
-
-    private suspend fun downloadFileResumable(
-        primaryUrl: String,
-        backupUrls: List<String>,
-        targetFile: File,
-        referer: String,
-        onProgress: suspend (progress: Float, speedBytesPerSec: Long) -> Unit
-    ) = withContext(Dispatchers.IO) {
-        if (targetFile.exists() && targetFile.length() > 1024L) {
-            onProgress(1f, 0L)
-            return@withContext
-        }
-        val partFile = File(targetFile.parentFile, "${targetFile.name}.part")
-        val urls = listOf(primaryUrl) + backupUrls
-        var lastError: Exception? = null
-
-        for (url in urls) {
-            if (url.isBlank()) continue
-            try {
-                val existingBytes = if (partFile.exists()) partFile.length() else 0L
-                val reqBuilder = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", BiliApiClient.USER_AGENT)
-                    .header("Referer", referer)
-                if (existingBytes > 0L) {
-                    reqBuilder.header("Range", "bytes=$existingBytes-")
-                }
-
-                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                    if (resp.code == 416) {
-                        // Range not satisfiable -> file likely already complete or mismatched, restart cleanly
-                        partFile.delete()
-                        throw IllegalStateException("HTTP 416 Range mismatch")
-                    }
-                    if (!resp.isSuccessful && resp.code != 206) {
-                        throw IllegalStateException("下载流失败 HTTP ${resp.code}")
-                    }
-                    val append = resp.code == 206 && existingBytes > 0L
-                    val contentLength = resp.body?.contentLength() ?: -1L
-                    val totalBytes = if (contentLength > 0L) {
-                        if (append) existingBytes + contentLength else contentLength
-                    } else -1L
-
-                    val body = resp.body ?: throw IllegalStateException("空响应体")
-                    var downloaded = if (append) existingBytes else 0L
-                    var lastReportTime = System.currentTimeMillis()
-                    var lastReportBytes = downloaded
-
-                    body.byteStream().use { input ->
-                        FileOutputStream(partFile, append).use { output ->
-                            val buf = ByteArray(64 * 1024)
-                            while (true) {
-                                val read = input.read(buf)
-                                if (read == -1) break
-                                output.write(buf, 0, read)
-                                downloaded += read
-
-                                val now = System.currentTimeMillis()
-                                val dt = now - lastReportTime
-                                if (dt >= 350L) {
-                                    val speed = ((downloaded - lastReportBytes) * 1000L) / dt.coerceAtLeast(1L)
-                                    val pct = if (totalBytes > 0L) {
-                                        (downloaded.toFloat() / totalBytes).coerceIn(0f, 1f)
-                                    } else 0.5f
-                                    onProgress(pct, speed)
-                                    lastReportTime = now
-                                    lastReportBytes = downloaded
-                                }
-                            }
-                        }
-                    }
-
-                    if (targetFile.exists()) targetFile.delete()
-                    if (!partFile.renameTo(targetFile)) {
-                        partFile.copyTo(targetFile, overwrite = true)
-                        partFile.delete()
-                    }
-                    onProgress(1f, 0L)
-                    return@withContext
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (e: Exception) {
-                lastError = e
-            }
-        }
-        throw lastError ?: IllegalStateException("视频流下载失败")
     }
 }
