@@ -17,6 +17,7 @@ import com.bilicache.app.data.model.VideoQualityOption
 import com.bilicache.app.util.DanmakuParser
 import com.bilicache.app.util.FormatUtils
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -32,10 +33,16 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import java.io.IOException
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 class BiliApiException(val code: Int, message: String) : IOException(message)
 
@@ -50,6 +57,17 @@ class BiliApiClient(
 ) {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val wbiMutex = Mutex()
+
+    /** Derived API client with strict 20s overall callTimeout so no JSON call can ever hang indefinitely. */
+    private val apiHttpClient: OkHttpClient = httpClient.newBuilder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(20, TimeUnit.SECONDS)
+        .build()
+
+    @Volatile
+    private var preferWbiSubReplies: Boolean = false
 
     @Volatile
     private var cachedImgKey: String = ""
@@ -130,29 +148,46 @@ class BiliApiClient(
         captureCookies: Boolean = false
     ): JsonObject = withContext(Dispatchers.IO) {
         val req = buildRequest(url, referer)
-        httpClient.newCall(req).execute().use { resp ->
-            if (captureCookies) {
-                saveSetCookies(resp.headers("Set-Cookie"))
-            }
-            if (resp.code == 412) {
-                throw BiliApiException(412, "触发 B 站风控校验 (412)，请稍候重试或登录后再试")
-            }
-            if (resp.code == 429) {
-                throw BiliApiException(429, "请求过于频繁 (429)，正在自动限速重试")
-            }
-            val body = resp.body?.string().orEmpty()
-            val trimmed = body.trimStart()
-            if (!resp.isSuccessful && (trimmed.isBlank() || !trimmed.startsWith("{"))) {
-                throw BiliApiException(resp.code, "HTTP 请求失败: ${resp.code}")
-            }
-            if (trimmed.isBlank() || !trimmed.startsWith("{")) {
-                throw BiliApiException(-502, "接口返回非 JSON 响应 (HTTP ${resp.code})")
-            }
-            runCatching {
-                json.parseToJsonElement(trimmed).jsonObject
-            }.getOrElse {
-                throw BiliApiException(-502, "接口响应解析异常 (HTTP ${resp.code})")
-            }
+        val call = apiHttpClient.newCall(req)
+        suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        response.use { resp ->
+                            if (captureCookies) {
+                                saveSetCookies(resp.headers("Set-Cookie"))
+                            }
+                            if (resp.code == 412) {
+                                throw BiliApiException(412, "触发 B 站风控校验 (412)，请稍候重试或登录后再试")
+                            }
+                            if (resp.code == 429) {
+                                throw BiliApiException(429, "请求过于频繁 (429)，正在自动限速重试")
+                            }
+                            val body = resp.body?.string().orEmpty()
+                            val trimmed = body.trimStart()
+                            if (!resp.isSuccessful && (trimmed.isBlank() || !trimmed.startsWith("{"))) {
+                                throw BiliApiException(resp.code, "HTTP 请求失败: ${resp.code}")
+                            }
+                            if (trimmed.isBlank() || !trimmed.startsWith("{")) {
+                                throw BiliApiException(-502, "接口返回非 JSON 响应 (HTTP ${resp.code})")
+                            }
+                            val parsed = runCatching {
+                                json.parseToJsonElement(trimmed).jsonObject
+                            }.getOrElse {
+                                throw BiliApiException(-502, "接口响应解析异常 (HTTP ${resp.code})")
+                            }
+                            if (cont.isActive) cont.resume(parsed)
+                        }
+                    } catch (t: Throwable) {
+                        if (cont.isActive) cont.resumeWithException(t)
+                    }
+                }
+            })
         }
     }
 
@@ -476,8 +511,7 @@ class BiliApiClient(
             "pagination_str" to paginationJson
         )
         val url = buildWbiUrl("/x/v2/reply/wbi/main", params)
-        val referer = if (bvid.isNotBlank()) "https://www.bilibili.com/video/$bvid/" else REFERER
-        val root = executeJson(url, referer = referer)
+        val root = executeJson(url)
         val code = root.int("code")
         if (code != 0) {
             throw BiliApiException(code, root.str("message").ifBlank { "获取评论区失败 ($code)" })
@@ -523,9 +557,61 @@ class BiliApiClient(
         bvid: String = ""
     ): SubReplyPage {
         ensureSessionWarmup()
-        val url = "$apiBaseUrl/x/v2/reply/reply?oid=$oid&type=1&root=$rootRpid&pn=$page&ps=$pageSize&web_location=333.788"
-        val referer = if (bvid.isNotBlank()) "https://www.bilibili.com/video/$bvid/" else REFERER
-        val root = executeJson(url, referer = referer)
+        val videoReferer = if (bvid.isNotBlank()) "https://www.bilibili.com/video/$bvid/" else REFERER
+
+        suspend fun executePlain(): JsonObject {
+            val url = "$apiBaseUrl/x/v2/reply/reply?oid=$oid&type=1&root=$rootRpid&pn=$page&ps=$pageSize"
+            return executeJson(url, referer = REFERER)
+        }
+
+        suspend fun executeWbiSigned(): JsonObject {
+            val params = mapOf(
+                "oid" to oid.toString(),
+                "type" to "1",
+                "root" to rootRpid.toString(),
+                "pn" to page.toString(),
+                "ps" to pageSize.toString(),
+                "web_location" to "333.788"
+            )
+            val url = buildWbiUrl("/x/v2/reply/reply", params)
+            return executeJson(url, referer = videoReferer)
+        }
+
+        val root = if (preferWbiSubReplies) {
+            try {
+                val r = executeWbiSigned()
+                if (r.int("code") == -352 || r.int("code") == -403) {
+                    preferWbiSubReplies = false
+                    executePlain()
+                } else r
+            } catch (e: BiliApiException) {
+                if (e.code == 412 || e.code == -352 || e.code == -403) {
+                    preferWbiSubReplies = false
+                    executePlain()
+                } else throw e
+            }
+        } else {
+            try {
+                val r = executePlain()
+                val c = r.int("code")
+                if (c == -352 || c == -403) {
+                    val wbiResp = runCatching { executeWbiSigned() }.getOrNull()
+                    if (wbiResp != null && wbiResp.int("code") == 0) {
+                        preferWbiSubReplies = true
+                        wbiResp
+                    } else r
+                } else r
+            } catch (e: BiliApiException) {
+                if (e.code == 412 || e.code == -352 || e.code == -403) {
+                    val wbiResp = runCatching { executeWbiSigned() }.getOrNull()
+                    if (wbiResp != null && wbiResp.int("code") == 0) {
+                        preferWbiSubReplies = true
+                        wbiResp
+                    } else throw e
+                } else throw e
+            }
+        }
+
         val code = root.int("code")
         if (code != 0) {
             throw BiliApiException(code, root.str("message").ifBlank { "获取楼中楼失败 ($code)" })

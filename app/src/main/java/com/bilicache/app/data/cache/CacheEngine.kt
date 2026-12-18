@@ -14,6 +14,7 @@ import com.bilicache.app.data.model.SubReplyPage
 import com.bilicache.app.util.FormatUtils
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -74,7 +75,46 @@ internal data class SubReplyPlan(
 private sealed interface SubPageOutcome {
     data class Success(val page: SubReplyPage) : SubPageOutcome
     data object AuthLimited : SubPageOutcome
-    data object Failed : SubPageOutcome
+    data class Failed(val errorCode: Int = 0) : SubPageOutcome
+}
+
+/**
+ * Circuit breaker for `/x/v2/reply/reply` so persistent rate limits or server errors
+ * NEVER stall the entire comment crawl on page 1; skips sub-replies temporarily while
+ * continuing main comment pages, then automatically probes & backfills deferred hot threads.
+ */
+internal class SubReplyCircuitState(
+    private val failureThreshold: Int = 3,
+    private val cooldownMs: Long = 15_000L,
+    private val clockMs: () -> Long = { System.currentTimeMillis() }
+) {
+    private val consecutiveFailures = AtomicInteger(0)
+    private val openUntilMs = AtomicLong(0L)
+    private val lastErrorCode = AtomicInteger(0)
+
+    fun isOpen(nowMs: Long = clockMs()): Boolean = nowMs < openUntilMs.get()
+    fun lastCode(): Int = lastErrorCode.get()
+
+    fun recordSuccess() {
+        consecutiveFailures.set(0)
+        openUntilMs.set(0L)
+    }
+
+    /** Returns true when this failure trips the circuit breaker open. */
+    fun recordFailure(errorCode: Int, nowMs: Long = clockMs()): Boolean {
+        if (errorCode != 0) lastErrorCode.set(errorCode)
+        val count = consecutiveFailures.incrementAndGet()
+        if (count >= failureThreshold) {
+            openUntilMs.set(nowMs + cooldownMs)
+            return true
+        }
+        return false
+    }
+
+    fun resetForProbe() {
+        consecutiveFailures.set(0)
+        openUntilMs.set(0L)
+    }
 }
 
 /**
@@ -137,7 +177,7 @@ class CacheEngine(
         runningJobs[options.bvid]?.cancel()
         onStartForeground()
 
-        val job = scope.launch {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             runCachePipeline(options)
         }
         runningJobs[options.bvid] = job
@@ -145,6 +185,7 @@ class CacheEngine(
             // Compare-and-remove prevents an old cancelled job from removing a newly enqueued job
             runningJobs.remove(options.bvid, job)
         }
+        job.start()
     }
 
     fun pause(bvid: String) {
@@ -647,9 +688,12 @@ class CacheEngine(
         val uniqueStoredCount = AtomicInteger(knownRpids.size)
         val attemptedSubRoots = ConcurrentHashMap.newKeySet<Long>()
         val failedHotPages = Collections.synchronizedList(ArrayList<Pair<SubReplyTarget, Int>>())
+        val deferredHotTargets = Collections.synchronizedList(ArrayList<SubReplyTarget>())
+        val subCircuit = SubReplyCircuitState()
         val subReplyAuthLimited = AtomicBoolean(false)
         val speedTracker = CommentSpeedTracker()
         val lastUiEmitMs = AtomicLong(0L)
+        val lastDbCountSyncMs = AtomicLong(System.currentTimeMillis())
         var lastDbSyncTimeMs = System.currentTimeMillis()
 
         fun currentProgressRatio(): Float {
@@ -664,11 +708,10 @@ class CacheEngine(
         fun formatLiveMessage(phaseLabel: String): String {
             val stored = uniqueStoredCount.get()
             val spd = speedTracker.itemsPerSecond()
-            val cooldown = rate.remainingCooldownMs()
-            return when {
-                cooldown >= 800L -> "触发限流，冷却 ${String.format("%.1f", cooldown / 1000.0)}s · 已缓存 $stored 条"
-                spd > 0 -> "$phaseLabel · 已缓存 $stored 条 ($spd 条/秒)"
-                else -> "$phaseLabel · 已缓存 $stored 条"
+            return if (spd > 0 && !phaseLabel.contains("冷却") && !phaseLabel.contains("受限") && !phaseLabel.contains("重试")) {
+                "$phaseLabel · 已缓存 $stored 条 ($spd 条/秒)"
+            } else {
+                "$phaseLabel · 已缓存 $stored 条"
             }
         }
 
@@ -676,10 +719,13 @@ class CacheEngine(
             val now = System.currentTimeMillis()
             val prev = lastUiEmitMs.get()
             if (!force && now - prev < 350L) return
-            if (force || lastUiEmitMs.compareAndSet(prev, now)) {
-                val liveProgress = startProgress + (endProgress - startProgress) * currentProgressRatio()
-                updateLiveState(bvid, videoTitle, CacheStatus.DOWNLOADING_COMMENTS, liveProgress, formatLiveMessage(phaseLabel))
+            if (force) {
+                lastUiEmitMs.set(now)
+            } else if (!lastUiEmitMs.compareAndSet(prev, now)) {
+                return
             }
+            val liveProgress = startProgress + (endProgress - startProgress) * currentProgressRatio()
+            updateLiveState(bvid, videoTitle, CacheStatus.DOWNLOADING_COMMENTS, liveProgress, formatLiveMessage(phaseLabel))
         }
 
         suspend fun persistBatch(entities: List<CachedCommentEntity>, phaseLabel: String, forceUi: Boolean = false) {
@@ -693,6 +739,18 @@ class CacheEngine(
             }
             speedTracker.record(entities.size)
             emitUiProgress(phaseLabel, force = forceUi)
+
+            // Also refresh DB cachedCommentCount every 2s so LibraryScreen card badge ticks up smoothly
+            val now = System.currentTimeMillis()
+            val prevSync = lastDbCountSyncMs.get()
+            if (now - prevSync >= 2000L && lastDbCountSyncMs.compareAndSet(prevSync, now)) {
+                db.videoDao().updateCommentSync(
+                    bvid = bvid,
+                    count = uniqueStoredCount.get(),
+                    nextOffset = nextOffset,
+                    complete = false
+                )
+            }
         }
 
         updateLiveState(bvid, videoTitle, CacheStatus.DOWNLOADING_COMMENTS, startProgress, "正在高速抓取评论区...")
@@ -714,7 +772,10 @@ class CacheEngine(
                 semaphore = subSem,
                 attemptedSubRoots = attemptedSubRoots,
                 failedHotPages = failedHotPages,
+                deferredHotTargets = deferredHotTargets,
+                subCircuit = subCircuit,
                 subReplyAuthLimited = subReplyAuthLimited,
+                onStatusHint = { hint -> emitUiProgress(hint, force = true) },
                 persistWave = { entities -> persistBatch(entities, "优先补全热评回复") }
             )
         }
@@ -728,7 +789,7 @@ class CacheEngine(
                 nextOffset = nextOffset,
                 ownerJob = ownerJob,
                 rate = rate,
-                onCooldownNotice = { emitUiProgress("正在抓取评论区", force = true) }
+                onCooldownNotice = { hint -> emitUiProgress(hint, force = true) }
             )
 
             val page: CommentMainPage = when (mainOutcome) {
@@ -807,25 +868,30 @@ class CacheEngine(
             }
 
             // Fetch sub-replies strictly prioritizing top/hot comments first, saving progressively per wave!
+            // If sub-reply API temporarily trips circuit breaker, defer hot targets & keep crawling main pages without stalling!
             if (targetCandidates.isNotEmpty() && !subReplyAuthLimited.get()) {
-                fetchSubRepliesPrioritized(
-                    bvid = bvid,
-                    oid = oid,
-                    upMid = upMid,
-                    candidates = targetCandidates,
-                    incremental = options.incrementalCommentsOnly,
-                    unlimitedMainMode = unlimitedMainMode,
-                    ownerJob = ownerJob,
-                    rate = rate,
-                    semaphore = subSem,
-                    attemptedSubRoots = attemptedSubRoots,
-                    failedHotPages = failedHotPages,
-                    subReplyAuthLimited = subReplyAuthLimited,
-                    persistWave = { entities, isHot ->
-                        val label = if (isHot) "优先缓存热评回复" else "正在抓取楼中楼回复"
-                        persistBatch(entities, label)
-                    }
-                )
+                if (subCircuit.isOpen()) {
+                    targetCandidates.filter { it.isHotTier }.forEach { deferredHotTargets.add(it) }
+                } else {
+                    fetchSubRepliesPrioritized(
+                        bvid = bvid,
+                        oid = oid,
+                        upMid = upMid,
+                        candidates = targetCandidates,
+                        incremental = options.incrementalCommentsOnly,
+                        unlimitedMainMode = unlimitedMainMode,
+                        ownerJob = ownerJob,
+                        rate = rate,
+                        semaphore = subSem,
+                        attemptedSubRoots = attemptedSubRoots,
+                        failedHotPages = failedHotPages,
+                        deferredHotTargets = deferredHotTargets,
+                        subCircuit = subCircuit,
+                        subReplyAuthLimited = subReplyAuthLimited,
+                        onStatusHint = { hint -> emitUiProgress(hint, force = true) },
+                        persistWave = { entities, label -> persistBatch(entities, label) }
+                    )
+                }
             }
 
             nextOffset = page.nextOffset
@@ -859,50 +925,85 @@ class CacheEngine(
             }
         }
 
-        // Phase 2: Post-crawl Hot Comment Integrity Retry & Unfinished Hot Thread Backfill
+        // Phase 2: Post-crawl Hot Comment Integrity Retry & Deferred / Unfinished Hot Thread Backfill
         if (!fatalStopped && !subReplyAuthLimited.get() && isJobStillOwner(bvid, ownerJob) && options.cacheSubReplies) {
-            // 2a. Retry any individual pages of hot threads that failed during a momentary 412/network glitch
-            val retrySnapshot = synchronized(failedHotPages) {
-                val copy = failedHotPages.distinctBy { it.first.rpid to it.second }
-                    .sortedWith(
-                        compareByDescending<Pair<SubReplyTarget, Int>> { it.first.isTop }
-                            .thenByDescending { it.first.likeCount }
-                            .thenBy { it.second }
-                    )
-                    .take(40)
-                failedHotPages.clear()
+            // 2a. Backfill hot threads that were deferred when sub-reply circuit breaker tripped
+            val deferredCopy = synchronized(deferredHotTargets) {
+                val copy = deferredHotTargets.distinctBy { it.rpid }
+                deferredHotTargets.clear()
                 copy
             }
-            if (retrySnapshot.isNotEmpty()) {
-                emitUiProgress("复检补全热评漏页", force = true)
+            if (deferredCopy.isNotEmpty()) {
+                emitUiProgress("冷却结束，回补热评楼中楼", force = true)
                 delay(2000L)
-                for ((target, pn) in retrySnapshot) {
-                    if (!isJobStillOwner(bvid, ownerJob) || subReplyAuthLimited.get()) break
-                    val outcome = fetchOneSubPageWithRetry(
-                        bvid = bvid,
-                        oid = oid,
-                        upMid = upMid,
-                        rootRpid = target.rpid,
-                        pageNum = pn,
-                        maxAttempts = 3,
-                        ownerJob = ownerJob,
-                        rate = rate,
-                        semaphore = subSem,
-                        authLimited = subReplyAuthLimited
-                    )
-                    when (outcome) {
-                        is SubPageOutcome.Success -> {
-                            val ents = outcome.page.replies.map { it.toEntity(hotOrder = Int.MAX_VALUE) }
-                            persistBatch(ents, "复检补全热评漏页")
+                subCircuit.resetForProbe()
+                fetchSubRepliesPrioritized(
+                    bvid = bvid,
+                    oid = oid,
+                    upMid = upMid,
+                    candidates = deferredCopy,
+                    incremental = false,
+                    unlimitedMainMode = unlimitedMainMode,
+                    ownerJob = ownerJob,
+                    rate = rate,
+                    semaphore = subSem,
+                    attemptedSubRoots = attemptedSubRoots,
+                    failedHotPages = failedHotPages,
+                    deferredHotTargets = deferredHotTargets,
+                    subCircuit = subCircuit,
+                    subReplyAuthLimited = subReplyAuthLimited,
+                    onStatusHint = { hint -> emitUiProgress(hint, force = true) },
+                    persistWave = { ents, _ -> persistBatch(ents, "回补热评楼中楼") }
+                )
+            }
+
+            // 2b. Retry individual pages of hot threads that failed during a momentary glitch
+            if (!subCircuit.isOpen() && !subReplyAuthLimited.get() && isJobStillOwner(bvid, ownerJob)) {
+                val retrySnapshot = synchronized(failedHotPages) {
+                    val copy = failedHotPages.distinctBy { it.first.rpid to it.second }
+                        .sortedWith(
+                            compareByDescending<Pair<SubReplyTarget, Int>> { it.first.isTop }
+                                .thenByDescending { it.first.likeCount }
+                                .thenBy { it.second }
+                        )
+                        .take(30)
+                    failedHotPages.clear()
+                    copy
+                }
+                if (retrySnapshot.isNotEmpty()) {
+                    emitUiProgress("复检补全热评漏页", force = true)
+                    delay(1500L)
+                    for ((target, pn) in retrySnapshot) {
+                        if (!isJobStillOwner(bvid, ownerJob) || subReplyAuthLimited.get() || subCircuit.isOpen()) break
+                        val outcome = fetchOneSubPageWithRetry(
+                            bvid = bvid,
+                            oid = oid,
+                            upMid = upMid,
+                            rootRpid = target.rpid,
+                            pageNum = pn,
+                            maxAttempts = 2,
+                            ownerJob = ownerJob,
+                            rate = rate,
+                            semaphore = subSem,
+                            subCircuit = subCircuit,
+                            authLimited = subReplyAuthLimited,
+                            onStatusHint = { hint -> emitUiProgress(hint, force = true) }
+                        )
+                        when (outcome) {
+                            is SubPageOutcome.Success -> {
+                                subCircuit.recordSuccess()
+                                val ents = outcome.page.replies.map { it.toEntity(hotOrder = Int.MAX_VALUE) }
+                                persistBatch(ents, "复检补全热评漏页")
+                            }
+                            SubPageOutcome.AuthLimited -> subReplyAuthLimited.set(true)
+                            is SubPageOutcome.Failed -> subCircuit.recordFailure(outcome.errorCode)
                         }
-                        SubPageOutcome.AuthLimited -> subReplyAuthLimited.set(true)
-                        SubPageOutcome.Failed -> Unit
                     }
                 }
             }
 
-            // 2b. Backfill any older hot comments in SQLite that were still incomplete & not visited in this run
-            if (!subReplyAuthLimited.get() && isJobStillOwner(bvid, ownerJob)) {
+            // 2c. Backfill any older hot comments in SQLite that were still incomplete & not visited in this run
+            if (!subCircuit.isOpen() && !subReplyAuthLimited.get() && isJobStillOwner(bvid, ownerJob)) {
                 repairIncompleteHotRoots(
                     bvid = bvid,
                     oid = oid,
@@ -914,25 +1015,35 @@ class CacheEngine(
                     semaphore = subSem,
                     attemptedSubRoots = attemptedSubRoots,
                     failedHotPages = failedHotPages,
+                    deferredHotTargets = deferredHotTargets,
+                    subCircuit = subCircuit,
                     subReplyAuthLimited = subReplyAuthLimited,
+                    onStatusHint = { hint -> emitUiProgress(hint, force = true) },
                     persistWave = { entities -> persistBatch(entities, "补全历史热评回复") }
                 )
             }
         }
 
-        // Final exact DB sync & user-friendly diagnostic warning if auth-limited
+        // Final exact DB sync & user-friendly diagnostic warning if auth-limited or circuit-broken
         val finalStored = db.commentDao().countForOid(oid)
         db.videoDao().updateCommentSync(
             bvid = bvid,
             count = finalStored,
             nextOffset = nextOffset,
-            complete = (warningNote == null && !fatalStopped && !subReplyAuthLimited.get())
+            complete = (warningNote == null && !fatalStopped && !subReplyAuthLimited.get() && !subCircuit.isOpen())
         )
         if (warningNote == null) {
             if (finalStored <= 5 && totalEstimate > 20) {
                 warningNote = "未登录B站账号，仅缓存部分热评，登录后可点「增量更新」抓全量"
             } else if (subReplyAuthLimited.get()) {
                 warningNote = "部分楼中楼需登录(或重新登录)B站账号才能抓完整回复"
+            } else if (subCircuit.isOpen() || deferredHotTargets.isNotEmpty()) {
+                val errCode = subCircuit.lastCode()
+                warningNote = if (errCode != 0) {
+                    "部分楼中楼触发接口受限($errCode)，可稍后点「增量更新」补全"
+                } else {
+                    "部分楼中楼抓取受限，可稍后点「增量更新」补全"
+                }
             }
         }
         return warningNote
@@ -951,7 +1062,7 @@ class CacheEngine(
         nextOffset: String,
         ownerJob: Job?,
         rate: AdaptiveRateController,
-        onCooldownNotice: () -> Unit
+        onCooldownNotice: (String) -> Unit
     ): MainPageResult {
         var lastError: Exception = IOException("未知网络错误")
         val maxAttempts = 4
@@ -972,13 +1083,14 @@ class CacheEngine(
                         return MainPageResult.Fatal(warn)
                     }
                     isRiskControlCode(e.code) -> {
-                        rate.onRiskHit()
-                        onCooldownNotice()
+                        val cd = rate.onRiskHit()
+                        onCooldownNotice("主评触发限流(${e.code})，冷却 ${String.format("%.1f", cd / 1000.0)}s 重试")
                         if (attempt == maxAttempts) {
                             return MainPageResult.RetryExhausted("触发风控(${e.code})，已保留已抓评论", e)
                         }
                     }
                     isRetryableErrorCode(e.code) -> {
+                        onCooldownNotice("主评接口波动(${e.code})，重试中")
                         if (attempt == maxAttempts) {
                             return MainPageResult.RetryExhausted("接口暂时异常(${e.code})，已保留已抓评论", e)
                         }
@@ -990,6 +1102,7 @@ class CacheEngine(
                 }
             } catch (e: Exception) {
                 lastError = e
+                onCooldownNotice("主评网络波动，重试中 ($attempt/$maxAttempts)")
                 if (attempt == maxAttempts) {
                     return MainPageResult.RetryExhausted("网络波动中断，已保留已抓评论", e)
                 }
@@ -1010,7 +1123,10 @@ class CacheEngine(
         semaphore: Semaphore,
         attemptedSubRoots: MutableSet<Long>,
         failedHotPages: MutableList<Pair<SubReplyTarget, Int>>,
+        deferredHotTargets: MutableList<SubReplyTarget>,
+        subCircuit: SubReplyCircuitState,
         subReplyAuthLimited: AtomicBoolean,
+        onStatusHint: (String) -> Unit,
         persistWave: suspend (List<CachedCommentEntity>) -> Unit
     ) {
         val incompleteEntities = db.commentDao().getIncompleteHotRoots(oid, limit = limit)
@@ -1047,18 +1163,21 @@ class CacheEngine(
             semaphore = semaphore,
             attemptedSubRoots = attemptedSubRoots,
             failedHotPages = failedHotPages,
+            deferredHotTargets = deferredHotTargets,
+            subCircuit = subCircuit,
             subReplyAuthLimited = subReplyAuthLimited,
+            onStatusHint = onStatusHint,
             persistWave = { ents, _ -> persistWave(ents) }
         )
     }
 
     /**
-     * Fetches sub-replies with strict hot-comment priority and progressive wave persistence:
+     * Fetches sub-replies with strict hot-comment priority, parallel single-page execution,
+     * fail-fast circuit breaking (NEVER stalls main comments!), and live status updates:
      * 1. Queries existing sub-reply counts in one batch query.
      * 2. Sorts targets by (isTop DESC, isHotTier DESC, likeCount DESC, rcount DESC, hotOrder ASC).
-     * 3. Processes hot / multi-page threads strictly in priority order using bounded concurrent waves
-     *    so top hot comments finish 100% completely FIRST, with real-time DB & UI updates every wave.
-     * 4. Processes remaining tiny single-page cold threads concurrently so worker utilization stays high.
+     * 3. Multi-page threads (rcount > 20): fetched in strict priority order using concurrent waves.
+     * 4. Single-page threads (rcount <= 20): fetched concurrently in priority order (~1s per page!).
      */
     private suspend fun fetchSubRepliesPrioritized(
         bvid: String,
@@ -1072,8 +1191,11 @@ class CacheEngine(
         semaphore: Semaphore,
         attemptedSubRoots: MutableSet<Long>,
         failedHotPages: MutableList<Pair<SubReplyTarget, Int>>,
+        deferredHotTargets: MutableList<SubReplyTarget>,
+        subCircuit: SubReplyCircuitState,
         subReplyAuthLimited: AtomicBoolean,
-        persistWave: suspend (List<CachedCommentEntity>, isHot: Boolean) -> Unit
+        onStatusHint: (String) -> Unit,
+        persistWave: suspend (List<CachedCommentEntity>, label: String) -> Unit
     ) = coroutineScope {
         val unattempted = candidates.distinctBy { it.rpid }.filter { it.rpid !in attemptedSubRoots }
         if (unattempted.isEmpty()) return@coroutineScope
@@ -1084,7 +1206,6 @@ class CacheEngine(
         val filtered = unattempted.filter { t ->
             val existing = existingCounts[t.rpid] ?: 0
             if (incremental) {
-                // On incremental refresh, always inspect hot threads or threads whose rcount grew
                 t.isHotTier || existing < t.rcount
             } else {
                 existing < t.rcount
@@ -1093,13 +1214,23 @@ class CacheEngine(
         if (filtered.isEmpty()) return@coroutineScope
 
         val prioritized = prioritizeSubReplyTargets(filtered)
-        val (priorityThreads, smallColdThreads) = prioritized.partition { it.isHotTier || it.rcount > 20 }
+        val (multiPageThreads, singlePageThreads) = prioritized.partition { it.rcount > 20 }
 
-        // 1. Hot & multi-page threads strictly in priority order (pinned -> top hot -> high like)
-        for (target in priorityThreads) {
+        // 1. Multi-page hot threads strictly in priority order (pinned -> top hot -> high like)
+        for ((idx, target) in multiPageThreads.withIndex()) {
             if (!isJobStillOwner(bvid, ownerJob) || subReplyAuthLimited.get()) break
+            if (subCircuit.isOpen()) {
+                if (target.isHotTier) deferredHotTargets.add(target)
+                continue
+            }
             attemptedSubRoots.add(target.rpid)
             val existingCount = existingCounts[target.rpid] ?: 0
+            val phaseLabel = if (target.isHotTier) {
+                "优先缓存热评回复 (${idx + 1}/${multiPageThreads.size})"
+            } else {
+                "正在抓取楼中楼回复 (${idx + 1}/${multiPageThreads.size})"
+            }
+            onStatusHint(phaseLabel)
             fetchSingleThreadByWaves(
                 bvid = bvid,
                 oid = oid,
@@ -1111,38 +1242,101 @@ class CacheEngine(
                 ownerJob = ownerJob,
                 rate = rate,
                 semaphore = semaphore,
+                attemptedSubRoots = attemptedSubRoots,
                 failedHotPages = failedHotPages,
+                deferredHotTargets = deferredHotTargets,
+                subCircuit = subCircuit,
                 subReplyAuthLimited = subReplyAuthLimited,
-                persistWave = { ents -> persistWave(ents, target.isHotTier) }
+                onStatusHint = onStatusHint,
+                persistWave = { ents -> persistWave(ents, phaseLabel) }
             )
         }
 
-        // 2. Remaining tiny single-page non-hot threads concurrently in priority order
-        if (smallColdThreads.isNotEmpty() && !subReplyAuthLimited.get() && isJobStillOwner(bvid, ownerJob)) {
+        // 2. Single-page threads (rcount <= 20) concurrently in priority order — fast even on 15+ threads per page!
+        if (singlePageThreads.isNotEmpty() && !subReplyAuthLimited.get() && isJobStillOwner(bvid, ownerJob)) {
+            if (subCircuit.isOpen()) {
+                singlePageThreads.filter { it.isHotTier }.forEach { deferredHotTargets.add(it) }
+                return@coroutineScope
+            }
             val smallBatch = Collections.synchronizedList(ArrayList<CachedCommentEntity>())
-            smallColdThreads.map { target ->
-                attemptedSubRoots.add(target.rpid)
+            val overflowMultiPage = Collections.synchronizedList(ArrayList<Pair<SubReplyTarget, SubReplyPage>>())
+
+            singlePageThreads.map { target ->
                 async(Dispatchers.IO) {
-                    if (!isJobStillOwner(bvid, ownerJob) || subReplyAuthLimited.get()) return@async
+                    if (!isJobStillOwner(bvid, ownerJob) || subReplyAuthLimited.get() || subCircuit.isOpen()) {
+                        if (subCircuit.isOpen() && target.isHotTier) deferredHotTargets.add(target)
+                        return@async
+                    }
+                    attemptedSubRoots.add(target.rpid)
                     val outcome = fetchOneSubPageWithRetry(
                         bvid = bvid,
                         oid = oid,
                         upMid = upMid,
                         rootRpid = target.rpid,
                         pageNum = 1,
-                        maxAttempts = 3,
+                        maxAttempts = 2,
                         ownerJob = ownerJob,
                         rate = rate,
                         semaphore = semaphore,
-                        authLimited = subReplyAuthLimited
+                        subCircuit = subCircuit,
+                        authLimited = subReplyAuthLimited,
+                        onStatusHint = onStatusHint
                     )
-                    if (outcome is SubPageOutcome.Success) {
-                        outcome.page.replies.forEach { smallBatch.add(it.toEntity(hotOrder = Int.MAX_VALUE)) }
+                    when (outcome) {
+                        is SubPageOutcome.Success -> {
+                            subCircuit.recordSuccess()
+                            outcome.page.replies.forEach { smallBatch.add(it.toEntity(hotOrder = Int.MAX_VALUE)) }
+                            val actualSize = outcome.page.pageSize.coerceIn(1, 20)
+                            if (outcome.page.totalCount > actualSize) {
+                                overflowMultiPage.add(target to outcome.page)
+                            }
+                        }
+                        SubPageOutcome.AuthLimited -> subReplyAuthLimited.set(true)
+                        is SubPageOutcome.Failed -> {
+                            val tripped = subCircuit.recordFailure(outcome.errorCode)
+                            if (target.isHotTier) {
+                                if (tripped) {
+                                    attemptedSubRoots.remove(target.rpid)
+                                    deferredHotTargets.add(target)
+                                } else {
+                                    failedHotPages.add(target to 1)
+                                }
+                            }
+                            if (tripped) {
+                                onStatusHint("楼中楼暂时受限(${outcome.errorCode})，先继续抓主评稍后回补")
+                            }
+                        }
                     }
                 }
             }.awaitAll()
+
             if (smallBatch.isNotEmpty()) {
-                persistWave(ArrayList(smallBatch), false)
+                persistWave(ArrayList(smallBatch), "正在抓取楼中楼回复")
+            }
+
+            // If any single-page thread turned out to have >1 page, finish its remaining pages cleanly
+            for ((target, p1) in overflowMultiPage) {
+                if (!isJobStillOwner(bvid, ownerJob) || subReplyAuthLimited.get() || subCircuit.isOpen()) break
+                fetchRemainingPagesByWaves(
+                    bvid = bvid,
+                    oid = oid,
+                    upMid = upMid,
+                    target = target,
+                    p1 = p1,
+                    existingCachedCount = existingCounts[target.rpid] ?: 0,
+                    incremental = incremental,
+                    unlimitedMainMode = unlimitedMainMode,
+                    ownerJob = ownerJob,
+                    rate = rate,
+                    semaphore = semaphore,
+                    attemptedSubRoots = attemptedSubRoots,
+                    failedHotPages = failedHotPages,
+                    deferredHotTargets = deferredHotTargets,
+                    subCircuit = subCircuit,
+                    subReplyAuthLimited = subReplyAuthLimited,
+                    onStatusHint = onStatusHint,
+                    persistWave = { ents -> persistWave(ents, "优先缓存热评回复") }
+                )
             }
         }
     }
@@ -1158,11 +1352,15 @@ class CacheEngine(
         ownerJob: Job?,
         rate: AdaptiveRateController,
         semaphore: Semaphore,
+        attemptedSubRoots: MutableSet<Long>,
         failedHotPages: MutableList<Pair<SubReplyTarget, Int>>,
+        deferredHotTargets: MutableList<SubReplyTarget>,
+        subCircuit: SubReplyCircuitState,
         subReplyAuthLimited: AtomicBoolean,
+        onStatusHint: (String) -> Unit,
         persistWave: suspend (List<CachedCommentEntity>) -> Unit
-    ) = coroutineScope {
-        val maxAttempts = if (target.isHotTier) 4 else 3
+    ) {
+        val maxAttempts = if (target.isHotTier) 3 else 2
         val p1Outcome = fetchOneSubPageWithRetry(
             bvid = bvid,
             oid = oid,
@@ -1173,27 +1371,86 @@ class CacheEngine(
             ownerJob = ownerJob,
             rate = rate,
             semaphore = semaphore,
-            authLimited = subReplyAuthLimited
+            subCircuit = subCircuit,
+            authLimited = subReplyAuthLimited,
+            onStatusHint = onStatusHint
         )
 
         val p1 = when (p1Outcome) {
-            is SubPageOutcome.Success -> p1Outcome.page
+            is SubPageOutcome.Success -> {
+                subCircuit.recordSuccess()
+                p1Outcome.page
+            }
             SubPageOutcome.AuthLimited -> {
                 subReplyAuthLimited.set(true)
-                return@coroutineScope
+                return
             }
-            SubPageOutcome.Failed -> {
-                if (target.isHotTier) failedHotPages.add(target to 1)
-                return@coroutineScope
+            is SubPageOutcome.Failed -> {
+                val tripped = subCircuit.recordFailure(p1Outcome.errorCode)
+                if (target.isHotTier) {
+                    if (tripped) {
+                        attemptedSubRoots.remove(target.rpid)
+                        deferredHotTargets.add(target)
+                    } else {
+                        failedHotPages.add(target to 1)
+                    }
+                }
+                if (tripped) {
+                    onStatusHint("楼中楼暂时受限(${p1Outcome.errorCode})，先继续抓主评稍后回补")
+                }
+                return
             }
         }
 
         if (p1.replies.isNotEmpty()) {
             persistWave(p1.replies.map { it.toEntity(hotOrder = Int.MAX_VALUE) })
         } else if (p1.totalCount <= 0) {
-            return@coroutineScope
+            return
         }
 
+        fetchRemainingPagesByWaves(
+            bvid = bvid,
+            oid = oid,
+            upMid = upMid,
+            target = target,
+            p1 = p1,
+            existingCachedCount = existingCachedCount,
+            incremental = incremental,
+            unlimitedMainMode = unlimitedMainMode,
+            ownerJob = ownerJob,
+            rate = rate,
+            semaphore = semaphore,
+            attemptedSubRoots = attemptedSubRoots,
+            failedHotPages = failedHotPages,
+            deferredHotTargets = deferredHotTargets,
+            subCircuit = subCircuit,
+            subReplyAuthLimited = subReplyAuthLimited,
+            onStatusHint = onStatusHint,
+            persistWave = persistWave
+        )
+    }
+
+    private suspend fun fetchRemainingPagesByWaves(
+        bvid: String,
+        oid: Long,
+        upMid: Long,
+        target: SubReplyTarget,
+        p1: SubReplyPage,
+        existingCachedCount: Int,
+        incremental: Boolean,
+        unlimitedMainMode: Boolean,
+        ownerJob: Job?,
+        rate: AdaptiveRateController,
+        semaphore: Semaphore,
+        attemptedSubRoots: MutableSet<Long>,
+        failedHotPages: MutableList<Pair<SubReplyTarget, Int>>,
+        deferredHotTargets: MutableList<SubReplyTarget>,
+        subCircuit: SubReplyCircuitState,
+        subReplyAuthLimited: AtomicBoolean,
+        onStatusHint: (String) -> Unit,
+        persistWave: suspend (List<CachedCommentEntity>) -> Unit
+    ) = coroutineScope {
+        val maxAttempts = if (target.isHotTier) 3 else 2
         val maxSubPages = computeMaxSubPages(target, unlimitedMainMode)
         val plan = computeSubReplyPlan(
             totalCountFromApi = p1.totalCount,
@@ -1212,12 +1469,18 @@ class CacheEngine(
         var consecutiveEmptyPages = 0
         var pnCursor = plan.startPageAfterFirst
 
-        while (pnCursor <= plan.totalPages && isJobStillOwner(bvid, ownerJob) && !subReplyAuthLimited.get()) {
+        while (
+            pnCursor <= plan.totalPages &&
+            isJobStillOwner(bvid, ownerJob) &&
+            !subReplyAuthLimited.get() &&
+            !subCircuit.isOpen()
+        ) {
             val waveEnd = minOf(pnCursor + waveSize - 1, plan.totalPages)
             val wavePages = (pnCursor..waveEnd).toList()
 
             val waveResults = wavePages.map { pn ->
                 async(Dispatchers.IO) {
+                    if (subCircuit.isOpen()) return@async pn to SubPageOutcome.Failed(subCircuit.lastCode())
                     pn to fetchOneSubPageWithRetry(
                         bvid = bvid,
                         oid = oid,
@@ -1228,7 +1491,9 @@ class CacheEngine(
                         ownerJob = ownerJob,
                         rate = rate,
                         semaphore = semaphore,
-                        authLimited = subReplyAuthLimited
+                        subCircuit = subCircuit,
+                        authLimited = subReplyAuthLimited,
+                        onStatusHint = onStatusHint
                     )
                 }
             }.awaitAll().sortedBy { it.first }
@@ -1239,6 +1504,7 @@ class CacheEngine(
             for ((pn, outcome) in waveResults) {
                 when (outcome) {
                     is SubPageOutcome.Success -> {
+                        subCircuit.recordSuccess()
                         if (outcome.page.replies.isEmpty()) {
                             consecutiveEmptyPages++
                             if (consecutiveEmptyPages >= 2) {
@@ -1253,10 +1519,21 @@ class CacheEngine(
                         subReplyAuthLimited.set(true)
                         shouldStopThread = true
                     }
-                    SubPageOutcome.Failed -> {
-                        // A failed request is NOT an empty tail; record for Phase 2 repair if hot
+                    is SubPageOutcome.Failed -> {
                         consecutiveEmptyPages = 0
-                        if (target.isHotTier) failedHotPages.add(target to pn)
+                        val tripped = subCircuit.recordFailure(outcome.errorCode)
+                        if (target.isHotTier) {
+                            if (tripped) {
+                                attemptedSubRoots.remove(target.rpid)
+                                deferredHotTargets.add(target)
+                            } else {
+                                failedHotPages.add(target to pn)
+                            }
+                        }
+                        if (tripped) {
+                            onStatusHint("楼中楼暂时受限(${outcome.errorCode})，先继续抓主评稍后回补")
+                            shouldStopThread = true
+                        }
                     }
                 }
             }
@@ -1272,7 +1549,7 @@ class CacheEngine(
     /**
      * Fetches a single sub-reply page with:
      * - Global staggered pacing OUTSIDE Semaphore (never holds permits while sleeping!)
-     * - Up to [maxAttempts] retries on 412/-352/-509/429, transient 5xx, and IO/timeout errors
+     * - Bounded retries with live UI feedback (never silently stalls!)
      * - Explicit detection of Bilibili's {num:0,size:0,count:0} auth/pagination-block sentinel
      */
     private suspend fun fetchOneSubPageWithRetry(
@@ -1285,17 +1562,22 @@ class CacheEngine(
         ownerJob: Job?,
         rate: AdaptiveRateController,
         semaphore: Semaphore,
-        authLimited: AtomicBoolean
+        subCircuit: SubReplyCircuitState,
+        authLimited: AtomicBoolean,
+        onStatusHint: (String) -> Unit
     ): SubPageOutcome {
         var sentinelHits = 0
+        var lastErrCode = 0
         for (attempt in 1..maxAttempts) {
-            if (!isJobStillOwner(bvid, ownerJob)) return SubPageOutcome.Failed
+            if (!isJobStillOwner(bvid, ownerJob)) return SubPageOutcome.Failed(lastErrCode)
             if (authLimited.get()) return SubPageOutcome.AuthLimited
+            if (subCircuit.isOpen()) return SubPageOutcome.Failed(subCircuit.lastCode())
 
             // Always sleep for global pacing/cooldown BEFORE acquiring the HTTP semaphore permit!
             rate.awaitPacing(isSubReply = true)
-            if (!isJobStillOwner(bvid, ownerJob)) return SubPageOutcome.Failed
+            if (!isJobStillOwner(bvid, ownerJob)) return SubPageOutcome.Failed(lastErrCode)
             if (authLimited.get()) return SubPageOutcome.AuthLimited
+            if (subCircuit.isOpen()) return SubPageOutcome.Failed(subCircuit.lastCode())
 
             val result = try {
                 semaphore.withPermit {
@@ -1312,23 +1594,28 @@ class CacheEngine(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: BiliApiException) {
+                lastErrCode = e.code
                 when {
                     isRiskControlCode(e.code) -> {
-                        rate.onRiskHit()
+                        val cd = rate.onRiskHit()
+                        onStatusHint("楼中楼限流(${e.code})，冷却 ${String.format("%.1f", cd / 1000.0)}s 重试")
                         continue
                     }
                     isRetryableErrorCode(e.code) -> {
-                        delay(500L * attempt)
+                        onStatusHint("楼中楼接口波动(${e.code})，重试中")
+                        delay(450L * attempt)
                         continue
                     }
-                    else -> return SubPageOutcome.Failed
+                    else -> return SubPageOutcome.Failed(e.code)
                 }
             } catch (_: Exception) {
-                delay(550L * attempt)
+                lastErrCode = -1
+                onStatusHint("楼中楼网络波动，重试中 ($attempt/$maxAttempts)")
+                delay(500L * attempt)
                 continue
             }
 
-            if (result == null) return SubPageOutcome.Failed
+            if (result == null) return SubPageOutcome.Failed(lastErrCode)
 
             // Detect Bilibili's silent guest/cookie-expired pagination block ({num:0, size:0, count:0} on pn>=2)
             if (pageNum >= 2 && result.isEmptySentinel) {
@@ -1336,14 +1623,14 @@ class CacheEngine(
                 if (sentinelHits >= 2) {
                     return SubPageOutcome.AuthLimited
                 }
-                delay(700L)
+                delay(500L)
                 continue
             }
 
             rate.onSuccess()
             return SubPageOutcome.Success(result)
         }
-        return SubPageOutcome.Failed
+        return SubPageOutcome.Failed(lastErrCode)
     }
 
     private fun RemoteComment.toEntity(hotOrder: Int): CachedCommentEntity {

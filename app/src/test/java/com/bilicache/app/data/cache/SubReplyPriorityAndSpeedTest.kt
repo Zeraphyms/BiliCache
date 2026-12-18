@@ -113,4 +113,34 @@ class SubReplyPriorityAndSpeedTest {
         // Only the 100 recorded at t=3000 remains over span 4000ms -> 25 items/sec
         assertEquals(25, tracker.itemsPerSecond(nowMs = now))
     }
+
+    @Test
+    fun `SubReplyCircuitState trips open after 3 consecutive failures and recovers cleanly`() {
+        var now = 100_000L
+        val circuit = SubReplyCircuitState(failureThreshold = 3, cooldownMs = 15_000L, clockMs = { now })
+
+        assertFalse(circuit.isOpen(now))
+        assertFalse(circuit.recordFailure(-352, now))
+        assertFalse(circuit.isOpen(now))
+        assertFalse(circuit.recordFailure(-352, now))
+        assertFalse(circuit.isOpen(now))
+
+        // 3rd consecutive failure trips circuit open for 15s
+        assertTrue(circuit.recordFailure(-352, now))
+        assertTrue(circuit.isOpen(now))
+        assertEquals(-352, circuit.lastCode())
+
+        // Still open after 10s
+        now += 10_000L
+        assertTrue(circuit.isOpen(now))
+
+        // Auto-closes after 15s cooldown expires
+        now += 5_500L
+        assertFalse(circuit.isOpen(now))
+
+        // Success resets streak cleanly
+        circuit.recordSuccess()
+        assertFalse(circuit.recordFailure(412, now))
+        assertFalse(circuit.isOpen(now))
+    }
 }

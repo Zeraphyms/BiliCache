@@ -22,7 +22,7 @@ class AdaptiveRateController(
 ) {
     val subReplyConcurrency: Int = if (safeMode) 3 else 5
 
-    private val backoffMultiplierPct = AtomicInteger(100) // 100 = 1.0x, up to 350 = 3.5x
+    private val backoffMultiplierPct = AtomicInteger(100) // 100 = 1.0x, up to 300 = 3.0x
     private val consecutiveSuccesses = AtomicInteger(0)
     private val consecutiveRiskStreak = AtomicInteger(0)
     private val cooldownUntilMs = AtomicLong(0L)
@@ -66,10 +66,11 @@ class AdaptiveRateController(
         while (true) {
             val prevSlot = nextDispatchSlotMs.get()
             val cooldown = cooldownUntilMs.get()
-            val earliest = maxOf(nowMs, cooldown, prevSlot)
+            val boundedPrev = minOf(prevSlot, nowMs + MAX_DISPATCH_WAIT_MS)
+            val earliest = maxOf(nowMs, cooldown, boundedPrev)
             val nextSlot = earliest + spacing
             if (nextDispatchSlotMs.compareAndSet(prevSlot, nextSlot)) {
-                return (earliest - nowMs).coerceAtLeast(0L)
+                return (earliest - nowMs).coerceIn(0L, MAX_DISPATCH_WAIT_MS)
             }
         }
     }
@@ -79,8 +80,8 @@ class AdaptiveRateController(
         if (waitMs > 0L) {
             delay(waitMs)
         }
-        // If a risk cooldown was triggered while we were waiting, honor the updated cooldown too
-        val extraCooldown = remainingCooldownMs()
+        // If a risk cooldown was triggered while we were waiting, honor the updated cooldown (bounded)
+        val extraCooldown = remainingCooldownMs().coerceAtMost(MAX_DISPATCH_WAIT_MS)
         if (extraCooldown > 0L) {
             delay(extraCooldown)
         }
@@ -119,9 +120,9 @@ class AdaptiveRateController(
         val streak = consecutiveRiskStreak.incrementAndGet().coerceAtMost(4)
         backoffMultiplierPct.updateAndGet { cur ->
             val next = (cur * 3) / 2
-            next.coerceIn(150, 350)
+            next.coerceIn(150, 300)
         }
-        val cooldownMs = 2000L * streak // 2s -> 4s -> 6s -> 8s
+        val cooldownMs = 1500L + 1000L * (streak - 1) // 1.5s -> 2.5s -> 3.5s -> 4.5s max
         val targetUntil = nowMs + cooldownMs
         cooldownUntilMs.updateAndGet { prev -> maxOf(prev, targetUntil) }
         nextDispatchSlotMs.updateAndGet { prev -> maxOf(prev, targetUntil) }
@@ -130,5 +131,6 @@ class AdaptiveRateController(
 
     companion object {
         internal const val RISK_DEBOUNCE_MS = 2000L
+        internal const val MAX_DISPATCH_WAIT_MS = 5000L
     }
 }

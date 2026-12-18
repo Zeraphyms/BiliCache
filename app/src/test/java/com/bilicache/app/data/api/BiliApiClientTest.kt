@@ -204,8 +204,53 @@ class BiliApiClientTest {
         assertTrue(!page.isEmptySentinel)
 
         val recorded = server.takeRequest()
-        assertTrue(recorded.path.orEmpty().contains("web_location=333.788"))
-        assertEquals("https://www.bilibili.com/video/BV1GJ411x7h7/", recorded.getHeader("Referer"))
+        assertTrue("Primary sub-reply URL should stay clean without unsigned web_location", !recorded.path.orEmpty().contains("web_location"))
+        assertEquals(BiliApiClient.REFERER, recorded.getHeader("Referer"))
+    }
+
+    @Test
+    fun `fetchSubReplies automatically falls back to WBI-signed request when plain endpoint returns -352`() = runTest {
+        // 1. Plain request hits -352 risk check
+        server.enqueue(MockResponse().setBody("""{"code": -352, "message": "风控校验失败"}"""))
+        // 2. WBI nav key fetch
+        server.enqueue(MockResponse().setBody(navResponseBody))
+        // 3. WBI-signed sub-reply request succeeds
+        server.enqueue(
+            MockResponse().setBody(
+                """
+                {
+                  "code": 0,
+                  "data": {
+                    "upper": { "mid": 777 },
+                    "page": { "num": 1, "size": 20, "count": 5 },
+                    "replies": [
+                      {
+                        "rpid": 3001, "oid": 888, "root": 1001, "parent": 1001,
+                        "rcount": 0, "like": 9, "ctime": 1700001000,
+                        "member": { "mid": "12", "uname": "WBI成功用户", "avatar": "https://i0.hdslb.com/u.jpg", "level_info": { "current_level": 4 }, "vip": { "vipType": 0 } },
+                        "content": { "message": "WBI回退成功" },
+                        "reply_control": {}, "up_action": {}
+                      }
+                    ]
+                  }
+                }
+                """.trimIndent()
+            )
+        )
+
+        val page = client.fetchSubReplies(oid = 888L, rootRpid = 1001L, page = 1, bvid = "BV1GJ411x7h7")
+        assertEquals(5, page.totalCount)
+        assertEquals(1, page.replies.size)
+        assertEquals("WBI回退成功", page.replies.first().message)
+
+        val req1 = server.takeRequest()
+        val reqNav = server.takeRequest()
+        val reqWbi = server.takeRequest()
+        assertTrue(req1.path.orEmpty().startsWith("/x/v2/reply/reply"))
+        assertTrue(reqNav.path.orEmpty().startsWith("/x/web-interface/nav"))
+        assertTrue(reqWbi.path.orEmpty().contains("w_rid="))
+        assertTrue(reqWbi.path.orEmpty().contains("web_location=333.788"))
+        assertEquals("https://www.bilibili.com/video/BV1GJ411x7h7/", reqWbi.getHeader("Referer"))
     }
 
     @Test
