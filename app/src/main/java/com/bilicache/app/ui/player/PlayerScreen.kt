@@ -55,6 +55,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.StayCurrentPortrait
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.MonetizationOn
 import androidx.compose.material.icons.outlined.PlayCircleOutline
 import androidx.compose.material.icons.outlined.Share
@@ -130,6 +131,7 @@ import com.bilicache.app.data.db.CachedPageEntity
 import com.bilicache.app.data.db.CachedVideoEntity
 import com.bilicache.app.data.model.CacheStatus
 import com.bilicache.app.data.model.CommentPicture
+import com.bilicache.app.data.model.DanmakuItem
 import com.bilicache.app.ui.comments.CommentListSnapshot
 import com.bilicache.app.ui.comments.CommentSectionTab
 import com.bilicache.app.ui.comments.CommentSortMode
@@ -246,15 +248,15 @@ fun PlayerScreen(
     val activeAudioPath = activePage?.audioFilePath?.ifBlank { video?.audioFilePath.orEmpty() } ?: video?.audioFilePath.orEmpty()
     val activeDanmakuPath = activePage?.danmakuFilePath?.ifBlank { video?.danmakuFilePath.orEmpty() } ?: video?.danmakuFilePath.orEmpty()
 
-    // Danmaku list parsed & collision-free lane-scheduled off-thread
-    var danmakus by remember { mutableStateOf<List<ScheduledDanmaku>>(emptyList()) }
+    // Danmaku parsed once off-thread; DanmakuOverlay dynamically schedules lanes for active viewport & settings
+    var rawDanmakus by remember { mutableStateOf<List<DanmakuItem>>(emptyList()) }
     var showDanmaku by remember { mutableStateOf(settings.showDanmakuByDefault) }
+    var showDanmakuSettings by remember { mutableStateOf(false) }
     LaunchedEffect(activeDanmakuPath) {
-        danmakus = if (activeDanmakuPath.isNotBlank() && File(activeDanmakuPath).exists()) {
+        rawDanmakus = if (activeDanmakuPath.isNotBlank() && File(activeDanmakuPath).exists()) {
             withContext(Dispatchers.Default) {
                 runCatching {
-                    val parsed = DanmakuParser.parseXml(File(activeDanmakuPath).readText())
-                    DanmakuLaneScheduler.schedule(parsed)
+                    DanmakuParser.parseXml(File(activeDanmakuPath).readText())
                 }.getOrDefault(emptyList())
             }
         } else emptyList()
@@ -490,6 +492,7 @@ fun PlayerScreen(
     BackHandler {
         when {
             galleryState != null -> galleryState = null
+            showDanmakuSettings -> showDanmakuSettings = false
             selectedRootItem != null -> selectedRootItem = null
             showVerticalComments -> showVerticalComments = false
             viewMode != PlayerViewMode.STANDARD -> viewMode = PlayerViewMode.STANDARD
@@ -639,9 +642,11 @@ fun PlayerScreen(
                 }
             }
 
-            // Hardware-VSync 60/90/120Hz Danmaku Canvas Layer (ZERO recompositions!)
+            // Hardware-VSync 60/90/120Hz Danmaku Canvas Layer with live layout customization (ZERO recompositions!)
             DanmakuOverlay(
-                danmakus = danmakus,
+                rawDanmakus = rawDanmakus,
+                config = settings.danmakuConfig,
+                isPortraitFull = isPortraitFull,
                 isPlaying = isPlaying,
                 playbackSpeed = playbackSpeed,
                 seekRevision = seekRevision,
@@ -714,7 +719,7 @@ fun PlayerScreen(
                         playbackSpeed = playbackSpeed,
                         scaleMode = portraitScaleMode,
                         showDanmaku = showDanmaku,
-                        hasDanmaku = danmakus.isNotEmpty(),
+                        hasDanmaku = rawDanmakus.isNotEmpty(),
                         onExitToStandard = {
                             showVerticalComments = false
                             viewMode = PlayerViewMode.STANDARD
@@ -739,6 +744,7 @@ fun PlayerScreen(
                             seekRevision++
                         },
                         onToggleDanmaku = { showDanmaku = !showDanmaku },
+                        onOpenDanmakuSettings = { showDanmakuSettings = true },
                         onSelectSpeed = { spd ->
                             playbackSpeed = spd
                             speedBeforeLongPress = spd
@@ -800,7 +806,7 @@ fun PlayerScreen(
                             clock = clock,
                             playbackSpeed = playbackSpeed,
                             showDanmaku = showDanmaku,
-                            hasDanmaku = danmakus.isNotEmpty(),
+                            hasDanmaku = rawDanmakus.isNotEmpty(),
                             isLandscapeFullscreen = isLandscapeFull,
                             onBack = { if (isLandscapeFull) viewMode = PlayerViewMode.STANDARD else onBack() },
                             onTogglePlay = { togglePlayback() },
@@ -810,6 +816,7 @@ fun PlayerScreen(
                                 seekRevision++
                             },
                             onToggleDanmaku = { showDanmaku = !showDanmaku },
+                            onOpenDanmakuSettings = { showDanmakuSettings = true },
                             onSelectSpeed = { spd ->
                                 playbackSpeed = spd
                                 speedBeforeLongPress = spd
@@ -1091,6 +1098,18 @@ fun PlayerScreen(
         }
     }
 
+    if (showDanmakuSettings) {
+        DanmakuSettingsOverlay(
+            config = settings.danmakuConfig,
+            isPortraitFull = isPortraitFull,
+            isLandscapeDrawer = isLandscapeFull,
+            onConfigChange = { next ->
+                container.settingsStore.update { it.copy(danmakuConfig = next) }
+            },
+            onDismiss = { showDanmakuSettings = false }
+        )
+    }
+
     galleryState?.let { (pics, idx) ->
         FullScreenImageViewerDialog(
             pictures = pics,
@@ -1238,6 +1257,7 @@ private fun BiliPlayerControlsOverlay(
     onTogglePlay: () -> Unit,
     onSeek: (Long) -> Unit,
     onToggleDanmaku: () -> Unit,
+    onOpenDanmakuSettings: () -> Unit,
     onSelectSpeed: (Float) -> Unit,
     onEnterPortraitFull: () -> Unit,
     onToggleLandscapeFullscreen: () -> Unit
@@ -1282,6 +1302,21 @@ private fun BiliPlayerControlsOverlay(
                         color = Color.White,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold
+                    )
+                }
+                Spacer(Modifier.width(6.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Color.White.copy(alpha = 0.18f))
+                        .clickable { onOpenDanmakuSettings() }
+                        .padding(horizontal = 6.dp, vertical = 3.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Tune,
+                        contentDescription = "弹幕设置",
+                        tint = Color.White,
+                        modifier = Modifier.size(14.dp)
                     )
                 }
                 Spacer(Modifier.width(8.dp))

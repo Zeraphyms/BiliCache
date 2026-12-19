@@ -40,6 +40,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.SubtitlesOff
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.ThumbUp
 import androidx.compose.material3.DropdownMenu
@@ -358,6 +359,7 @@ fun PortraitPlayerOverlay(
     onTogglePlay: () -> Unit,
     onSeek: (Long) -> Unit,
     onToggleDanmaku: () -> Unit,
+    onOpenDanmakuSettings: () -> Unit,
     onSelectSpeed: (Float) -> Unit,
     onOpenComments: () -> Unit,
     onExportMp4: () -> Unit
@@ -664,6 +666,11 @@ fun PortraitPlayerOverlay(
                             label = if (showDanmaku) "弹幕开" else "弹幕关",
                             tint = if (showDanmaku) BiliPink else Color.White,
                             onClick = onToggleDanmaku
+                        )
+                        RailActionButton(
+                            icon = Icons.Default.Tune,
+                            label = "弹幕设",
+                            onClick = onOpenDanmakuSettings
                         )
                     }
 

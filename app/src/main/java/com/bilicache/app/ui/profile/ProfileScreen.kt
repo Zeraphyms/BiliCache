@@ -40,6 +40,7 @@ import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -91,6 +92,7 @@ import com.bilicache.app.data.model.QrPollState
 import com.bilicache.app.ui.components.BiliLevelBadge
 import com.bilicache.app.ui.components.BiliTagPill
 import com.bilicache.app.ui.components.rememberBackupTransferController
+import com.bilicache.app.ui.player.DanmakuSettingsBody
 import com.bilicache.app.ui.theme.BiliPink
 import com.bilicache.app.util.CrashLogger
 import com.bilicache.app.util.FormatUtils
@@ -115,6 +117,7 @@ fun ProfileScreen(container: AppContainer) {
     var showQrLogin by remember { mutableStateOf(false) }
     var showCookieDialog by remember { mutableStateOf(false) }
     var showClearMediaDialog by remember { mutableStateOf(false) }
+    var showDanmakuSettingsDialog by remember { mutableStateOf(false) }
 
     var videoStorageBytes by remember { mutableLongStateOf(0L) }
     var mediaStorageBytes by remember { mutableLongStateOf(0L) }
@@ -316,6 +319,15 @@ fun ProfileScreen(container: AppContainer) {
                 }
                 SettingSwitch("竖屏视频自动进入竖屏播放模式", settings.autoVerticalModeForPortrait) { v ->
                     container.settingsStore.update { it.copy(autoVerticalModeForPortrait = v) }
+                }
+                OutlinedButton(
+                    onClick = { showDanmakuSettingsDialog = true },
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)
+                ) {
+                    Icon(Icons.Default.Tune, contentDescription = null, tint = BiliPink, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("弹幕布局与屏蔽设置（横/竖屏独立）", color = BiliPink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                 }
                 SettingSwitch("默认缓存全量楼中楼回复", settings.cacheSubReplies) { v ->
                     container.settingsStore.update { it.copy(cacheSubReplies = v) }
@@ -540,6 +552,31 @@ fun ProfileScreen(container: AppContainer) {
                 }
             }
         )
+    }
+
+    if (showDanmakuSettingsDialog) {
+        Dialog(
+            onDismissRequest = { showDanmakuSettingsDialog = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth(0.94f)
+                    .height(620.dp)
+                    .clip(RoundedCornerShape(18.dp)),
+                color = MaterialTheme.colorScheme.surface
+            ) {
+                DanmakuSettingsBody(
+                    config = settings.danmakuConfig,
+                    isPortraitFull = false,
+                    allowModeSwitch = true,
+                    onConfigChange = { next ->
+                        container.settingsStore.update { it.copy(danmakuConfig = next) }
+                    },
+                    onDismiss = { showDanmakuSettingsDialog = false }
+                )
+            }
+        }
     }
 
     if (showWebLogin) {
