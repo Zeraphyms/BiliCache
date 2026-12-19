@@ -7,6 +7,12 @@ import kotlinx.coroutines.flow.asStateFlow
 
 enum class ThemeMode { SYSTEM, LIGHT, DARK }
 
+enum class PlaybackEndBehavior(val label: String, val shortLabel: String) {
+    LOOP("自动重播", "重播"),
+    AUTO_NEXT("自动刷下一个", "连播"),
+    PAUSE("播完自动暂停", "暂停")
+}
+
 enum class DanmakuDensity(val label: String, val lineSpacing: Float, val maxVisible: Int) {
     SPARSE("稀疏", 1.48f, 24),
     NORMAL("适中", 1.24f, 50),
@@ -105,7 +111,7 @@ data class AppSettings(
     val safeThrottle: Boolean = true,
     val showDanmakuByDefault: Boolean = true,
     val autoVerticalModeForPortrait: Boolean = true,
-    val autoReplay: Boolean = true,
+    val playbackEndBehavior: PlaybackEndBehavior = PlaybackEndBehavior.LOOP,
     val danmakuConfig: DanmakuConfig = DanmakuConfig()
 )
 
@@ -136,6 +142,14 @@ class SettingsStore(context: Context) {
             allowColor = prefs.getBoolean("dm_allowColor", true),
             blockedKeywords = prefs.getString("dm_blockedKeywords", "").orEmpty()
         )
+        val endBehaviorStr = prefs.getString("playbackEndBehavior", null)
+        val endBehavior = if (endBehaviorStr != null) {
+            runCatching { PlaybackEndBehavior.valueOf(endBehaviorStr) }.getOrDefault(PlaybackEndBehavior.LOOP)
+        } else if (prefs.getBoolean("autoReplay", true)) {
+            PlaybackEndBehavior.LOOP
+        } else {
+            PlaybackEndBehavior.PAUSE
+        }
         return AppSettings(
             themeMode = runCatching { ThemeMode.valueOf(themeStr) }.getOrDefault(ThemeMode.SYSTEM),
             defaultQuality = prefs.getInt("defaultQuality", 80),
@@ -149,7 +163,7 @@ class SettingsStore(context: Context) {
             safeThrottle = prefs.getBoolean("safeThrottle", true),
             showDanmakuByDefault = prefs.getBoolean("showDanmakuByDefault", true),
             autoVerticalModeForPortrait = prefs.getBoolean("autoVerticalModeForPortrait", true),
-            autoReplay = prefs.getBoolean("autoReplay", true),
+            playbackEndBehavior = endBehavior,
             danmakuConfig = dmConfig
         )
     }
@@ -171,7 +185,8 @@ class SettingsStore(context: Context) {
             .putBoolean("safeThrottle", next.safeThrottle)
             .putBoolean("showDanmakuByDefault", next.showDanmakuByDefault)
             .putBoolean("autoVerticalModeForPortrait", next.autoVerticalModeForPortrait)
-            .putBoolean("autoReplay", next.autoReplay)
+            .putString("playbackEndBehavior", next.playbackEndBehavior.name)
+            .putBoolean("autoReplay", next.playbackEndBehavior == PlaybackEndBehavior.LOOP)
             .putInt("dm_areaPercent", dm.areaPercent)
             .putInt("dm_portraitAreaPercent", dm.portraitAreaPercent)
             .putInt("dm_topMarginPercent", dm.topMarginPercent)

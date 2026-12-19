@@ -5,17 +5,22 @@ import android.content.Context
 import android.media.AudioManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -32,21 +37,24 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FastForward
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MovieCreation
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PauseCircleOutline
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.ScreenRotation
+import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.ThumbUp
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -80,6 +88,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.media3.exoplayer.ExoPlayer
 import coil.compose.AsyncImage
+import com.bilicache.app.data.cache.PlaybackEndBehavior
 import com.bilicache.app.data.db.CachedVideoEntity
 import com.bilicache.app.ui.components.buildThumbRequest
 import com.bilicache.app.ui.theme.BiliPink
@@ -93,7 +102,24 @@ enum class PlayerViewMode {
     LANDSCAPE_FULL
 }
 
+enum class OnEndedAction {
+    LOOP_CURRENT,
+    PLAY_NEXT,
+    PAUSE_AT_END
+}
+
 internal object PortraitModeHelper {
+
+    fun resolveOnEndedAction(
+        behavior: PlaybackEndBehavior,
+        hasNextVideo: Boolean
+    ): OnEndedAction {
+        return when (behavior) {
+            PlaybackEndBehavior.LOOP -> OnEndedAction.LOOP_CURRENT
+            PlaybackEndBehavior.AUTO_NEXT -> if (hasNextVideo) OnEndedAction.PLAY_NEXT else OnEndedAction.PAUSE_AT_END
+            PlaybackEndBehavior.PAUSE -> OnEndedAction.PAUSE_AT_END
+        }
+    }
 
     fun isPortraitAspect(width: Int, height: Int): Boolean {
         return width > 0 && height > 0 && height > width
@@ -345,11 +371,13 @@ fun PortraitGestureLayer(
 
 /**
  * Bilibili Story-style vertical fullscreen HUD with upgrades:
- * - Clean translucent top bar (Exit to standard mode, index pill, Danmaku toggle & settings, Speed/Auto-replay, Landscape switch)
+ * - Entire top row collapsed into one clean expandable settings button at the top-right corner
+ *   (houses mode switches, queue index, danmaku toggle & settings, speed, and playback-end behavior)
  * - Ergonomic right-side action rail (UP avatar, likes, open non-occluding comment drawer, export MP4, landscape)
  * - Bottom-left expandable title & UP info with crisp drop shadow
- * - Permanent razor-thin bottom interactive progress bar that expands with timestamp preview while scrubbing
+ * - Permanent razor-thin bottom interactive progress bar with subtle play/pause toggle
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PortraitPlayerOverlay(
     video: CachedVideoEntity?,
@@ -360,14 +388,16 @@ fun PortraitPlayerOverlay(
     isPlaying: Boolean,
     isLongPress2x: Boolean,
     controlsVisible: Boolean,
+    menuExpanded: Boolean,
+    onMenuExpandedChange: (Boolean) -> Unit,
     clock: PlaybackClockState,
     playbackSpeed: Float,
-    autoReplay: Boolean,
+    playbackEndBehavior: PlaybackEndBehavior,
     showDanmaku: Boolean,
     hasDanmaku: Boolean,
     onExitToStandard: () -> Unit,
     onSwitchToLandscape: () -> Unit,
-    onToggleAutoReplay: () -> Unit,
+    onSelectEndBehavior: (PlaybackEndBehavior) -> Unit,
     onTogglePlay: () -> Unit,
     onSeek: (Long) -> Unit,
     onToggleDanmaku: () -> Unit,
@@ -377,12 +407,11 @@ fun PortraitPlayerOverlay(
     onExportMp4: () -> Unit
 ) {
     val context = LocalContext.current
-    var speedMenuExpanded by remember { mutableStateOf(false) }
     var titleExpanded by remember(video?.bvid) { mutableStateOf(false) }
     val avatarReq = remember(ownerAvatarModel) { buildThumbRequest(context, ownerAvatarModel, 128) }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        // Long-press 2.0x speed indicator pill (always visible while holding)
+        // Long-press 2.0x speed indicator pill (cleanly centered near top with no top-bar clutter)
         AnimatedVisibility(
             visible = isLongPress2x,
             enter = fadeIn(),
@@ -390,7 +419,7 @@ fun PortraitPlayerOverlay(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(top = 54.dp)
+                .padding(top = 12.dp)
         ) {
             Row(
                 modifier = Modifier
@@ -408,22 +437,13 @@ fun PortraitPlayerOverlay(
 
         // Main Story HUD (toggleable for clean cinema view)
         AnimatedVisibility(
-            visible = controlsVisible,
+            visible = controlsVisible || menuExpanded,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
-                // Top gradient scrim
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(110.dp)
-                        .align(Alignment.TopCenter)
-                        .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.65f), Color.Transparent)))
-                )
-
-                // Bottom gradient scrim
+                // Soft bottom gradient scrim for legible title & UP info (no heavy top bar scrim!)
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -432,165 +452,27 @@ fun PortraitPlayerOverlay(
                         .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.82f))))
                 )
 
-                // Minimal Top Bar
-                Row(
+                // Single collapsed expandable settings button in the top-right corner
+                IconButton(
+                    onClick = { onMenuExpandedChange(!menuExpanded) },
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .align(Alignment.TopCenter)
+                        .align(Alignment.TopEnd)
                         .statusBarsPadding()
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .padding(top = 8.dp, end = 12.dp)
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = if (menuExpanded) 0.62f else 0.36f))
+                        .border(
+                            width = 0.7.dp,
+                            color = Color.White.copy(alpha = if (menuExpanded) 0.42f else 0.18f),
+                            shape = CircleShape
+                        )
                 ) {
-                    IconButton(onClick = onExitToStandard, modifier = Modifier.size(36.dp)) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "退出竖屏模式",
-                            tint = Color.White
-                        )
-                    }
-                    Text(
-                        text = "常规模式",
-                        color = Color.White,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color.Black.copy(alpha = 0.35f))
-                            .clickable { onExitToStandard() }
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
-                    if (!queueLabel.isNullOrBlank()) {
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = queueLabel,
-                            color = Color.White.copy(alpha = 0.85f),
-                            fontSize = 11.sp,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(Color.Black.copy(alpha = 0.32f))
-                                .padding(horizontal = 7.dp, vertical = 3.dp)
-                        )
-                    }
-
-                    Spacer(Modifier.weight(1f))
-
-                    // Danmaku toggle & settings moved to top bar for clean unobstructed right rail
-                    if (hasDanmaku) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color.Black.copy(alpha = if (showDanmaku) 0.38f else 0.26f))
-                                .then(
-                                    if (showDanmaku) {
-                                        Modifier.border(0.7.dp, Color.White.copy(alpha = 0.32f), RoundedCornerShape(12.dp))
-                                    } else {
-                                        Modifier
-                                    }
-                                )
-                                .clickable { onToggleDanmaku() }
-                                .padding(horizontal = 7.dp, vertical = 4.dp)
-                        ) {
-                            Text(
-                                text = if (showDanmaku) "弹 开" else "弹 关",
-                                color = Color.White.copy(alpha = if (showDanmaku) 0.95f else 0.55f),
-                                fontSize = 11.sp,
-                                fontWeight = if (showDanmaku) FontWeight.Medium else FontWeight.Normal,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                        Spacer(Modifier.width(5.dp))
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color.Black.copy(alpha = 0.35f))
-                                .clickable { onOpenDanmakuSettings() }
-                                .padding(horizontal = 6.dp, vertical = 4.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Tune,
-                                contentDescription = "弹幕设置",
-                                tint = Color.White,
-                                modifier = Modifier.size(14.dp)
-                            )
-                        }
-                        Spacer(Modifier.width(5.dp))
-                    }
-
-                    // Speed + Auto-replay dropdown
-                    Box {
-                        Text(
-                            text = if (playbackSpeed == 1.0f) "倍速" else "${playbackSpeed}x",
-                            color = if (playbackSpeed != 1.0f) BiliPink else Color.White,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            softWrap = false,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color.Black.copy(alpha = 0.35f))
-                                .clickable { speedMenuExpanded = true }
-                                .padding(horizontal = 7.dp, vertical = 4.dp)
-                        )
-                        DropdownMenu(
-                            expanded = speedMenuExpanded,
-                            onDismissRequest = { speedMenuExpanded = false }
-                        ) {
-                            listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f).forEach { spd ->
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            "${spd}x",
-                                            color = if (spd == playbackSpeed) BiliPink else MaterialTheme.colorScheme.onSurface,
-                                            fontWeight = if (spd == playbackSpeed) FontWeight.Bold else FontWeight.Normal
-                                        )
-                                    },
-                                    onClick = {
-                                        onSelectSpeed(spd)
-                                        speedMenuExpanded = false
-                                    }
-                                )
-                            }
-                            HorizontalDivider(thickness = 0.5.dp)
-                            DropdownMenuItem(
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Default.RepeatOne,
-                                        contentDescription = null,
-                                        tint = if (autoReplay) BiliPink else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                },
-                                text = {
-                                    Text(
-                                        text = if (autoReplay) "自动重播：开" else "自动重播：关",
-                                        color = if (autoReplay) BiliPink else MaterialTheme.colorScheme.onSurface,
-                                        fontWeight = if (autoReplay) FontWeight.Bold else FontWeight.Normal
-                                    )
-                                },
-                                onClick = {
-                                    onToggleAutoReplay()
-                                    speedMenuExpanded = false
-                                }
-                            )
-                        }
-                    }
-
-                    Spacer(Modifier.width(5.dp))
-
-                    // Landscape switch pill
-                    Text(
-                        text = "横屏",
-                        color = Color.White,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color.Black.copy(alpha = 0.35f))
-                            .clickable { onSwitchToLandscape() }
-                            .padding(horizontal = 7.dp, vertical = 4.dp)
+                    Icon(
+                        imageVector = if (menuExpanded) Icons.Default.Close else Icons.Default.MoreVert,
+                        contentDescription = if (menuExpanded) "收起设置" else "展开播放设置",
+                        tint = Color.White.copy(alpha = 0.94f),
+                        modifier = Modifier.size(20.dp)
                     )
                 }
 
@@ -735,6 +617,170 @@ fun PortraitPlayerOverlay(
             }
         }
 
+        // Tap-outside scrim & expandable frosted dark settings panel anchored under top-right button
+        if (menuExpanded) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = { onMenuExpandedChange(false) }
+                    )
+            )
+        }
+
+        AnimatedVisibility(
+            visible = menuExpanded,
+            enter = fadeIn() + expandVertically(expandFrom = Alignment.Top),
+            exit = fadeOut() + shrinkVertically(shrinkTowards = Alignment.Top),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .statusBarsPadding()
+                .padding(top = 50.dp, end = 12.dp)
+        ) {
+            Surface(
+                modifier = Modifier
+                    .width(256.dp)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
+                    ),
+                shape = RoundedCornerShape(16.dp),
+                color = Color(0xFF1A1A1F).copy(alpha = 0.91f),
+                border = androidx.compose.foundation.BorderStroke(0.8.dp, Color.White.copy(alpha = 0.14f))
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(11.dp)
+                ) {
+                    // Header: mode switches + optional queue index
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        GlassMenuChip(
+                            label = "常规模式",
+                            icon = Icons.AutoMirrored.Filled.ArrowBack,
+                            active = false,
+                            onClick = {
+                                onMenuExpandedChange(false)
+                                onExitToStandard()
+                            }
+                        )
+                        GlassMenuChip(
+                            label = "横屏",
+                            icon = Icons.Default.ScreenRotation,
+                            active = false,
+                            onClick = {
+                                onMenuExpandedChange(false)
+                                onSwitchToLandscape()
+                            }
+                        )
+                        Spacer(Modifier.weight(1f))
+                        if (!queueLabel.isNullOrBlank()) {
+                            Text(
+                                text = queueLabel,
+                                color = Color.White.copy(alpha = 0.65f),
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+
+                    if (hasDanmaku) {
+                        HorizontalDivider(color = Color.White.copy(alpha = 0.10f), thickness = 0.6.dp)
+                        Text("弹幕", color = Color.White.copy(alpha = 0.60f), fontSize = 11.sp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            GlassMenuChip(
+                                label = if (showDanmaku) "弹幕开" else "弹幕关",
+                                active = showDanmaku,
+                                onClick = onToggleDanmaku,
+                                modifier = Modifier.weight(1f)
+                            )
+                            GlassMenuChip(
+                                label = "布局设置",
+                                icon = Icons.Default.Tune,
+                                active = false,
+                                onClick = {
+                                    onMenuExpandedChange(false)
+                                    onOpenDanmakuSettings()
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = Color.White.copy(alpha = 0.10f), thickness = 0.6.dp)
+                    Text("倍速", color = Color.White.copy(alpha = 0.60f), fontSize = 11.sp)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f).forEach { spd ->
+                            val speedLabel = if (spd == 1.0f) "1x" else if (spd == 2.0f) "2x" else "${spd}x"
+                            GlassMenuChip(
+                                label = speedLabel,
+                                active = playbackSpeed == spd,
+                                onClick = { onSelectSpeed(spd) }
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = Color.White.copy(alpha = 0.10f), thickness = 0.6.dp)
+                    Text("播完后", color = Color.White.copy(alpha = 0.60f), fontSize = 11.sp)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        listOf(
+                            Triple(PlaybackEndBehavior.LOOP, Icons.Default.RepeatOne, "自动重播"),
+                            Triple(PlaybackEndBehavior.AUTO_NEXT, Icons.Default.SkipNext, "自动刷下一个"),
+                            Triple(PlaybackEndBehavior.PAUSE, Icons.Default.PauseCircleOutline, "播完自动暂停")
+                        ).forEach { (behavior, icon, label) ->
+                            val selected = playbackEndBehavior == behavior
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (selected) Color.White.copy(alpha = 0.14f) else Color.Transparent)
+                                    .clickable {
+                                        onSelectEndBehavior(behavior)
+                                        onMenuExpandedChange(false)
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = icon,
+                                    contentDescription = null,
+                                    tint = if (selected) Color.White else Color.White.copy(alpha = 0.65f),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = label,
+                                    color = if (selected) Color.White else Color.White.copy(alpha = 0.78f),
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (selected) {
+                                    Icon(
+                                        imageVector = Icons.Default.Check,
+                                        contentDescription = null,
+                                        tint = Color.White.copy(alpha = 0.92f),
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Center play/pause icons intentionally removed so portrait video view stays completely unobstructed.
         // Users can double-tap the center to play/pause, or tap the subtle bottom-left toggle beside the seek bar.
         PortraitThinSeekBar(
@@ -747,6 +793,50 @@ fun PortraitPlayerOverlay(
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
+        )
+    }
+}
+
+@Composable
+private fun GlassMenuChip(
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null
+) {
+    Row(
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color.White.copy(alpha = if (active) 0.18f else 0.08f))
+            .then(
+                if (active) {
+                    Modifier.border(0.6.dp, Color.White.copy(alpha = 0.36f), RoundedCornerShape(10.dp))
+                } else {
+                    Modifier
+                }
+            )
+            .clickable { onClick() }
+            .padding(horizontal = 9.dp, vertical = 6.dp)
+    ) {
+        if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = Color.White.copy(alpha = if (active) 0.96f else 0.80f),
+                modifier = Modifier.size(13.dp)
+            )
+            Spacer(Modifier.width(4.dp))
+        }
+        Text(
+            text = label,
+            color = Color.White.copy(alpha = if (active) 0.96f else 0.78f),
+            fontSize = 11.sp,
+            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            softWrap = false
         )
     }
 }

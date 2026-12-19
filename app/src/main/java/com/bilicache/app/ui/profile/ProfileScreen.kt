@@ -85,6 +85,7 @@ import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.bilicache.app.AppContainer
 import com.bilicache.app.data.api.BiliCookieStore
+import com.bilicache.app.data.cache.PlaybackEndBehavior
 import com.bilicache.app.data.cache.ThemeMode
 import com.bilicache.app.data.model.BiliUserInfo
 import com.bilicache.app.data.model.QrCodeSession
@@ -320,8 +321,23 @@ fun ProfileScreen(container: AppContainer) {
                 SettingSwitch("竖屏视频自动进入竖屏播放模式", settings.autoVerticalModeForPortrait) { v ->
                     container.settingsStore.update { it.copy(autoVerticalModeForPortrait = v) }
                 }
-                SettingSwitch("视频播完自动重播（洗脑循环）", settings.autoReplay) { v ->
-                    container.settingsStore.update { it.copy(autoReplay = v) }
+                Text("视频播完后行为", fontSize = 13.sp, modifier = Modifier.padding(top = 2.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(
+                        PlaybackEndBehavior.LOOP to "自动重播",
+                        PlaybackEndBehavior.AUTO_NEXT to "自动刷下一个",
+                        PlaybackEndBehavior.PAUSE to "播完暂停"
+                    ).forEach { (behavior, label) ->
+                        FilterChip(
+                            selected = settings.playbackEndBehavior == behavior,
+                            onClick = { container.settingsStore.update { it.copy(playbackEndBehavior = behavior) } },
+                            label = { Text(label, fontSize = 11.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                selectedLabelColor = BiliPink
+                            )
+                        )
+                    }
                 }
                 OutlinedButton(
                     onClick = { showDanmakuSettingsDialog = true },

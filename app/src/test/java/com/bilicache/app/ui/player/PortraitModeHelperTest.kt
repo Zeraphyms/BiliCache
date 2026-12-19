@@ -1,5 +1,6 @@
 package com.bilicache.app.ui.player
 
+import com.bilicache.app.data.cache.PlaybackEndBehavior
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -70,5 +71,29 @@ class PortraitModeHelperTest {
         assertFalse(PortraitModeHelper.shouldRestoreSavedPosition(savedPosMs = 60_000L, durationSec = 60))
         // When metadata duration is unknown (0), still restore valid mid-video offsets
         assertTrue(PortraitModeHelper.shouldRestoreSavedPosition(savedPosMs = 12_000L, durationSec = 0))
+    }
+
+    @Test
+    fun `resolveOnEndedAction maps loop, auto-next with bounds, and pause behaviors accurately`() {
+        assertEquals(
+            OnEndedAction.LOOP_CURRENT,
+            PortraitModeHelper.resolveOnEndedAction(PlaybackEndBehavior.LOOP, hasNextVideo = true)
+        )
+        assertEquals(
+            OnEndedAction.LOOP_CURRENT,
+            PortraitModeHelper.resolveOnEndedAction(PlaybackEndBehavior.LOOP, hasNextVideo = false)
+        )
+        assertEquals(
+            OnEndedAction.PLAY_NEXT,
+            PortraitModeHelper.resolveOnEndedAction(PlaybackEndBehavior.AUTO_NEXT, hasNextVideo = true)
+        )
+        assertEquals(
+            OnEndedAction.PAUSE_AT_END,
+            PortraitModeHelper.resolveOnEndedAction(PlaybackEndBehavior.AUTO_NEXT, hasNextVideo = false)
+        )
+        assertEquals(
+            OnEndedAction.PAUSE_AT_END,
+            PortraitModeHelper.resolveOnEndedAction(PlaybackEndBehavior.PAUSE, hasNextVideo = true)
+        )
     }
 }

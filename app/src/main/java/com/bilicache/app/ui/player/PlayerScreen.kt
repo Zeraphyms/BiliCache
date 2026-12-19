@@ -53,10 +53,12 @@ import androidx.compose.material.icons.filled.MovieCreation
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PauseCircleOutline
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.StayCurrentPortrait
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.MonetizationOn
@@ -145,6 +147,7 @@ import com.bilicache.app.ui.comments.CommentUiMapper
 import com.bilicache.app.ui.comments.FullScreenImageViewerDialog
 import com.bilicache.app.ui.comments.SubReplyDetailPanel
 import com.bilicache.app.data.cache.Mp4ExportSource
+import com.bilicache.app.data.cache.PlaybackEndBehavior
 import com.bilicache.app.ui.components.BiliTagPill
 import com.bilicache.app.ui.components.buildThumbRequest
 import com.bilicache.app.ui.components.rememberBackupTransferController
@@ -305,8 +308,12 @@ fun PlayerScreen(
     }
 
     // Keep native ExoPlayer single-video auto-replay (REPEAT_MODE_ONE) in sync with user preference
-    LaunchedEffect(exoPlayer, settings.autoReplay) {
-        exoPlayer.repeatMode = if (settings.autoReplay) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+    LaunchedEffect(exoPlayer, settings.playbackEndBehavior) {
+        exoPlayer.repeatMode = if (settings.playbackEndBehavior == PlaybackEndBehavior.LOOP) {
+            Player.REPEAT_MODE_ONE
+        } else {
+            Player.REPEAT_MODE_OFF
+        }
     }
 
     // Isolated clock & player UI states (NEVER read clock.posMs directly in PlayerScreen body!)
@@ -320,23 +327,30 @@ fun PlayerScreen(
     var transformState by remember { mutableStateOf(VideoTransformState()) }
     var isTransformingVideo by remember { mutableStateOf(false) }
     var showVerticalComments by remember { mutableStateOf(false) }
+    var portraitMenuExpanded by remember { mutableStateOf(false) }
     var autoModeAppliedBvid by remember { mutableStateOf<String?>(null) }
     var controlsVisible by remember { mutableStateOf(true) }
     var hudText by remember { mutableStateOf<String?>(null) }
 
     val isPortraitFull = viewMode == PlayerViewMode.PORTRAIT_FULL
     val isLandscapeFull = viewMode == PlayerViewMode.LANDSCAPE_FULL
-    val latestAutoReplay by rememberUpdatedState(settings.autoReplay)
+    val latestEndBehavior by rememberUpdatedState(settings.playbackEndBehavior)
+    val curQueueIdx = remember(playableBvids, activeBvid) { playableBvids.indexOf(activeBvid) }
+    val hasPrevVideo = curQueueIdx > 0
+    val hasNextVideo = curQueueIdx in 0 until (playableBvids.size - 1)
+    val latestHasNextVideo by rememberUpdatedState(hasNextVideo)
 
-    // Reset manual zoom/rotation cleanly when switching videos, parts, orientation modes, or opening comments
+    // Reset manual zoom/rotation & menu cleanly when switching videos, parts, orientation modes, or opening comments
     LaunchedEffect(activeBvid, currentCid, viewMode) {
         transformState = VideoTransformState()
         isTransformingVideo = false
+        portraitMenuExpanded = false
     }
     LaunchedEffect(showVerticalComments) {
         if (showVerticalComments) {
             transformState = VideoTransformState()
             isTransformingVideo = false
+            portraitMenuExpanded = false
         }
     }
 
@@ -379,6 +393,8 @@ fun PlayerScreen(
         }
     }
 
+    val latestSwitchNeighbor by rememberUpdatedState<(Int) -> Unit> { step -> switchToNeighborVideo(step) }
+
     DisposableEffect(exoPlayer, activeBvid, settings.autoVerticalModeForPortrait) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
@@ -405,15 +421,24 @@ fun PlayerScreen(
                 clock.durationMs = exoPlayer.duration.coerceAtLeast(1L)
                 clock.posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
                 if (playbackState == Player.STATE_ENDED) {
-                    if (latestAutoReplay) {
-                        // Failsafe for scrubbing right to EOF or edge DASH clips
-                        exoPlayer.seekTo(0L)
-                        exoPlayer.playWhenReady = true
-                        exoPlayer.play()
-                        clock.posMs = 0L
-                        seekRevision++
-                    } else {
-                        controlsVisible = true
+                    when (PortraitModeHelper.resolveOnEndedAction(latestEndBehavior, latestHasNextVideo)) {
+                        OnEndedAction.LOOP_CURRENT -> {
+                            // Failsafe for scrubbing right to EOF or edge DASH clips
+                            exoPlayer.seekTo(0L)
+                            exoPlayer.playWhenReady = true
+                            exoPlayer.play()
+                            clock.posMs = 0L
+                            seekRevision++
+                        }
+                        OnEndedAction.PLAY_NEXT -> {
+                            latestSwitchNeighbor(+1)
+                        }
+                        OnEndedAction.PAUSE_AT_END -> {
+                            controlsVisible = true
+                            if (latestEndBehavior == PlaybackEndBehavior.AUTO_NEXT && !latestHasNextVideo) {
+                                Toast.makeText(context, "已是最后一条缓存视频", Toast.LENGTH_SHORT).show()
+                            }
+                        }
                     }
                 }
             }
@@ -541,6 +566,7 @@ fun PlayerScreen(
         when {
             galleryState != null -> galleryState = null
             showDanmakuSettings -> showDanmakuSettings = false
+            portraitMenuExpanded -> portraitMenuExpanded = false
             selectedRootItem != null -> selectedRootItem = null
             showVerticalComments -> showVerticalComments = false
             viewMode != PlayerViewMode.STANDARD -> viewMode = PlayerViewMode.STANDARD
@@ -561,10 +587,7 @@ fun PlayerScreen(
     val videoObj = if (videoMatchesActive) videoObjRaw else null
     val totalCachedComments = commentSnapshot.totalCachedCount
     val isRefreshingComments = activeTasks.containsKey(activeBvid)
-    val curQueueIdx = remember(playableBvids, activeBvid) { playableBvids.indexOf(activeBvid) }
     val queueLabel = if (playableBvids.size > 1 && curQueueIdx >= 0) "${curQueueIdx + 1}/${playableBvids.size}" else null
-    val hasPrevVideo = curQueueIdx > 0
-    val hasNextVideo = curQueueIdx in 0 until (playableBvids.size - 1)
     val portraitVideoWeight by animateFloatAsState(
         targetValue = if (isPortraitFull && showVerticalComments) 0.38f else 1f,
         label = "portrait_video_weight"
@@ -612,14 +635,9 @@ fun PlayerScreen(
         }
     }
 
-    val toggleAutoReplay: () -> Unit = {
-        val next = !settings.autoReplay
-        container.settingsStore.update { it.copy(autoReplay = next) }
-        Toast.makeText(
-            context,
-            if (next) "已开启：播完自动重播" else "已关闭：播完自动重播",
-            Toast.LENGTH_SHORT
-        ).show()
+    val selectEndBehavior: (PlaybackEndBehavior) -> Unit = { next ->
+        container.settingsStore.update { it.copy(playbackEndBehavior = next) }
+        Toast.makeText(context, "播完后：${next.label}", Toast.LENGTH_SHORT).show()
     }
 
     Column(
@@ -787,22 +805,26 @@ fun PlayerScreen(
                         isPlaying = isPlaying,
                         isLongPress2x = isLongPress2x,
                         controlsVisible = controlsVisible,
+                        menuExpanded = portraitMenuExpanded,
+                        onMenuExpandedChange = { portraitMenuExpanded = it },
                         clock = clock,
                         playbackSpeed = playbackSpeed,
-                        autoReplay = settings.autoReplay,
+                        playbackEndBehavior = settings.playbackEndBehavior,
                         showDanmaku = showDanmaku,
                         hasDanmaku = rawDanmakus.isNotEmpty(),
                         onExitToStandard = {
+                            portraitMenuExpanded = false
                             showVerticalComments = false
                             viewMode = PlayerViewMode.STANDARD
                             controlsVisible = true
                         },
                         onSwitchToLandscape = {
+                            portraitMenuExpanded = false
                             showVerticalComments = false
                             viewMode = PlayerViewMode.LANDSCAPE_FULL
                             controlsVisible = true
                         },
-                        onToggleAutoReplay = toggleAutoReplay,
+                        onSelectEndBehavior = selectEndBehavior,
                         onTogglePlay = { togglePlayback() },
                         onSeek = { pos ->
                             exoPlayer.seekTo(pos)
@@ -884,7 +906,7 @@ fun PlayerScreen(
                             isPlaying = isPlaying,
                             clock = clock,
                             playbackSpeed = playbackSpeed,
-                            autoReplay = settings.autoReplay,
+                            playbackEndBehavior = settings.playbackEndBehavior,
                             showDanmaku = showDanmaku,
                             hasDanmaku = rawDanmakus.isNotEmpty(),
                             isLandscapeFullscreen = isLandscapeFull,
@@ -902,7 +924,7 @@ fun PlayerScreen(
                                 speedBeforeLongPress = spd
                                 exoPlayer.playbackParameters = PlaybackParameters(spd)
                             },
-                            onToggleAutoReplay = toggleAutoReplay,
+                            onSelectEndBehavior = selectEndBehavior,
                             onEnterPortraitFull = {
                                 showVerticalComments = false
                                 viewMode = PlayerViewMode.PORTRAIT_FULL
@@ -917,11 +939,11 @@ fun PlayerScreen(
             }
 
             // One-tap reset pill whenever user zoomed/panned/rotated the video with two fingers
-            if (transformState.isModified && !isTransformingVideo && !isLongPress2x && !(isPortraitFull && showVerticalComments)) {
+            if (transformState.isModified && !isTransformingVideo && !isLongPress2x && !portraitMenuExpanded && !(isPortraitFull && showVerticalComments)) {
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .then(if (isPortraitFull) Modifier.statusBarsPadding().padding(top = 50.dp) else Modifier.padding(top = 46.dp))
+                        .then(if (isPortraitFull) Modifier.statusBarsPadding().padding(top = 12.dp) else Modifier.padding(top = 46.dp))
                         .clip(RoundedCornerShape(16.dp))
                         .background(Color.Black.copy(alpha = 0.68f))
                         .border(0.8.dp, Color.White.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
@@ -1366,7 +1388,7 @@ private fun BiliPlayerControlsOverlay(
     isPlaying: Boolean,
     clock: PlaybackClockState,
     playbackSpeed: Float,
-    autoReplay: Boolean,
+    playbackEndBehavior: PlaybackEndBehavior,
     showDanmaku: Boolean,
     hasDanmaku: Boolean,
     isLandscapeFullscreen: Boolean,
@@ -1376,7 +1398,7 @@ private fun BiliPlayerControlsOverlay(
     onToggleDanmaku: () -> Unit,
     onOpenDanmakuSettings: () -> Unit,
     onSelectSpeed: (Float) -> Unit,
-    onToggleAutoReplay: () -> Unit,
+    onSelectEndBehavior: (PlaybackEndBehavior) -> Unit,
     onEnterPortraitFull: () -> Unit,
     onToggleLandscapeFullscreen: () -> Unit
 ) {
@@ -1479,27 +1501,34 @@ private fun BiliPlayerControlsOverlay(
                         )
                     }
                     HorizontalDivider(thickness = 0.5.dp)
-                    DropdownMenuItem(
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Default.RepeatOne,
-                                contentDescription = null,
-                                tint = if (autoReplay) BiliPink else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        },
-                        text = {
-                            Text(
-                                text = if (autoReplay) "自动重播：开" else "自动重播：关",
-                                color = if (autoReplay) BiliPink else MaterialTheme.colorScheme.onSurface,
-                                fontWeight = if (autoReplay) FontWeight.Bold else FontWeight.Normal
-                            )
-                        },
-                        onClick = {
-                            onToggleAutoReplay()
-                            speedMenuExpanded = false
-                        }
-                    )
+                    listOf(
+                        Triple(PlaybackEndBehavior.LOOP, Icons.Default.RepeatOne, "播完：自动重播"),
+                        Triple(PlaybackEndBehavior.AUTO_NEXT, Icons.Default.SkipNext, "播完：自动刷下一个"),
+                        Triple(PlaybackEndBehavior.PAUSE, Icons.Default.PauseCircleOutline, "播完：自动暂停")
+                    ).forEach { (behavior, icon, label) ->
+                        val selected = playbackEndBehavior == behavior
+                        DropdownMenuItem(
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = icon,
+                                    contentDescription = null,
+                                    tint = if (selected) BiliPink else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            },
+                            text = {
+                                Text(
+                                    text = label,
+                                    color = if (selected) BiliPink else MaterialTheme.colorScheme.onSurface,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                                )
+                            },
+                            onClick = {
+                                onSelectEndBehavior(behavior)
+                                speedMenuExpanded = false
+                            }
+                        )
+                    }
                 }
             }
 
