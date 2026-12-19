@@ -90,11 +90,22 @@ class Mp4ExportPlannerTest {
     @Test
     fun `direct copy check mux progress and friendly codec errors work cleanly`() {
         assertTrue(Mp4ExportPlanner.isDirectMp4CopyPossible("/x/video.mp4", ""))
+        assertFalse(Mp4ExportPlanner.isDirectMp4CopyPossible("/x/video.mp4", "", forceCompatibleH264 = true))
         assertFalse(Mp4ExportPlanner.isDirectMp4CopyPossible("/x/video.m4s", ""))
         assertFalse(Mp4ExportPlanner.isDirectMp4CopyPossible("/x/video.mp4", "/x/audio.m4s"))
 
         assertEquals(0.5f, Mp4ExportPlanner.computeMuxFraction(50_000L, 100_000L), 0.001f)
         assertEquals(1f, Mp4ExportPlanner.computeMuxFraction(120_000L, 100_000L), 0.001f)
         assertTrue(Mp4ExportPlanner.friendlyCodecError("video/av01").contains("AV1"))
+    }
+
+    @Test
+    fun `shouldAutoTranscodeToH264 keeps AVC plus AAC lossless and routes HEVC AV1 or forced mode to Transformer`() {
+        assertFalse(Mp4ExportPlanner.shouldAutoTranscodeToH264("video/avc", "audio/mp4a-latm", forceCompatibleH264 = false))
+        assertFalse(Mp4ExportPlanner.shouldAutoTranscodeToH264("video/avc", null, forceCompatibleH264 = false))
+        assertTrue(Mp4ExportPlanner.shouldAutoTranscodeToH264("video/hevc", "audio/mp4a-latm", forceCompatibleH264 = false))
+        assertTrue(Mp4ExportPlanner.shouldAutoTranscodeToH264("video/av01", "audio/mp4a-latm", forceCompatibleH264 = false))
+        assertTrue(Mp4ExportPlanner.shouldAutoTranscodeToH264("video/avc", "audio/flac", forceCompatibleH264 = false))
+        assertTrue(Mp4ExportPlanner.shouldAutoTranscodeToH264("video/avc", "audio/mp4a-latm", forceCompatibleH264 = true))
     }
 }

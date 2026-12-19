@@ -28,6 +28,8 @@ import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -53,6 +55,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bilicache.app.AppContainer
+import com.bilicache.app.data.cache.Mp4ExportMode
 import com.bilicache.app.data.cache.Mp4ExportPlanner
 import com.bilicache.app.data.cache.Mp4ExportProgress
 import com.bilicache.app.data.cache.Mp4ExportResult
@@ -94,22 +97,34 @@ fun rememberMp4ExportController(container: AppContainer): Mp4ExportController {
 
     var partPickerSources by remember { mutableStateOf<List<Mp4ExportSource>?>(null) }
     var destChooserSource by remember { mutableStateOf<Mp4ExportSource?>(null) }
+    var forceCompatibleH264 by remember { mutableStateOf(false) }
     var pendingSafSource by remember { mutableStateOf<Mp4ExportSource?>(null) }
+    var pendingSafForceH264 by remember { mutableStateOf(false) }
     var activeJob by remember { mutableStateOf<Job?>(null) }
     var completedInfo by remember { mutableStateOf<CompletedMp4Info?>(null) }
 
     val progressFlow = remember { MutableStateFlow(Mp4ExportProgress("", 0f)) }
     val progressState by progressFlow.collectAsState()
 
-    fun runExportToUri(source: Mp4ExportSource, targetUri: Uri, locationLabel: String, onFinally: suspend () -> Unit = {}) {
+    fun runExportToUri(
+        source: Mp4ExportSource,
+        targetUri: Uri,
+        locationLabel: String,
+        forceH264: Boolean,
+        onFinally: suspend () -> Unit = {}
+    ) {
         activeJob?.cancel()
-        progressFlow.value = Mp4ExportProgress("准备无损合成 MP4...", 0.02f)
+        progressFlow.value = Mp4ExportProgress(
+            if (forceH264) "准备兼容转码 H.264 / AAC..." else "准备合成 MP4...",
+            0.02f
+        )
         lateinit var launched: Job
         launched = scope.launch {
             var tempFile: java.io.File? = null
             try {
-                val (file, result) = container.mp4ExportManager.remuxToTempMp4(
+                val (file, result) = container.mp4ExportManager.exportToTempMp4(
                     source = source,
+                    forceCompatibleH264 = forceH264,
                     onProgress = { p -> progressFlow.value = p }
                 )
                 tempFile = file
@@ -144,7 +159,7 @@ fun rememberMp4ExportController(container: AppContainer): Mp4ExportController {
         activeJob = launched
     }
 
-    fun exportToGallery(source: Mp4ExportSource) {
+    fun exportToGallery(source: Mp4ExportSource, forceH264: Boolean) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             Toast.makeText(context, "Android 9 及以下请选择保存位置", Toast.LENGTH_SHORT).show()
             return
@@ -173,6 +188,7 @@ fun rememberMp4ExportController(container: AppContainer): Mp4ExportController {
                 source = source,
                 targetUri = uri,
                 locationLabel = "系统相册 / Movies / BiliCache",
+                forceH264 = forceH264,
                 onFinally = {
                     val doneValues = ContentValues().apply {
                         put(MediaStore.Video.Media.IS_PENDING, 0)
@@ -187,9 +203,10 @@ fun rememberMp4ExportController(container: AppContainer): Mp4ExportController {
         contract = ActivityResultContracts.CreateDocument("video/mp4")
     ) { uri: Uri? ->
         val src = pendingSafSource
+        val forceH264 = pendingSafForceH264
         pendingSafSource = null
         if (uri != null && src != null) {
-            runExportToUri(source = src, targetUri = uri, locationLabel = "所选文件夹")
+            runExportToUri(source = src, targetUri = uri, locationLabel = "所选文件夹", forceH264 = forceH264)
         }
     }
 
@@ -246,7 +263,7 @@ fun rememberMp4ExportController(container: AppContainer): Mp4ExportController {
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = "将音视频无损合成通用 .mp4 文件（不重编码、保持原画质），对方无需安装本 App，可直接发微信/QQ 或系统播放器观看。",
+                        text = "默认自动无损极速合成原画质 .mp4；若原视频为 HEVC / AV1 等非通用编码，将自动通过 Media3 转码为全平台兼容的 H.264 / AAC。",
                         fontSize = 12.sp,
                         lineHeight = 17.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -259,6 +276,27 @@ fun rememberMp4ExportController(container: AppContainer): Mp4ExportController {
                         fontWeight = FontWeight.Medium
                     )
 
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { forceCompatibleH264 = !forceCompatibleH264 }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = forceCompatibleH264,
+                            onCheckedChange = { forceCompatibleH264 = it },
+                            colors = CheckboxDefaults.colors(checkedColor = BiliPink),
+                            modifier = Modifier.size(32.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("强制兼容转码（H.264 / AAC）", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            Text("若极少数播放器或微信无法播放再勾选，耗时略长", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         Surface(
                             shape = RoundedCornerShape(10.dp),
@@ -266,8 +304,9 @@ fun rememberMp4ExportController(container: AppContainer): Mp4ExportController {
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable {
+                                    val force = forceCompatibleH264
                                     destChooserSource = null
-                                    exportToGallery(src)
+                                    exportToGallery(src, force)
                                 }
                         ) {
                             Row(
@@ -290,8 +329,10 @@ fun rememberMp4ExportController(container: AppContainer): Mp4ExportController {
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable {
+                                val force = forceCompatibleH264
                                 destChooserSource = null
                                 pendingSafSource = src
+                                pendingSafForceH264 = force
                                 val fileName = Mp4ExportPlanner.buildExportFileName(
                                     title = src.title,
                                     bvid = src.bvid,
@@ -364,7 +405,13 @@ fun rememberMp4ExportController(container: AppContainer): Mp4ExportController {
             title = { Text("MP4 导出成功", fontWeight = FontWeight.Bold, fontSize = 15.sp) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    val modeText = when (info.result.mode) {
+                        Mp4ExportMode.DIRECT_COPY -> "直拷原 MP4（原画质）"
+                        Mp4ExportMode.LOSSLESS_REMUX -> "无损合成（原画质，未重编码）"
+                        Mp4ExportMode.TRANSCODED_H264_AAC -> "兼容转码（H.264 / AAC）"
+                    }
                     Text("文件名：${info.result.fileName}", fontSize = 13.sp)
+                    Text("方式：$modeText", fontSize = 12.sp, color = BiliPink)
                     Text("大小：${FormatUtils.formatBytes(info.result.sizeBytes)}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Text("位置：${info.locationLabel}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (!info.result.hasAudio) {

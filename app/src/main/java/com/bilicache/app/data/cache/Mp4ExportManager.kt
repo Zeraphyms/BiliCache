@@ -5,11 +5,27 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.net.Uri
+import androidx.annotation.OptIn
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.transformer.Composition
+import androidx.media3.transformer.EditedMediaItem
+import androidx.media3.transformer.EditedMediaItemSequence
+import androidx.media3.transformer.ExportException
+import androidx.media3.transformer.ExportResult
+import androidx.media3.transformer.ProgressHolder
+import androidx.media3.transformer.Transformer
 import com.bilicache.app.data.db.CachedPageEntity
 import com.bilicache.app.data.db.CachedVideoEntity
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -35,15 +51,22 @@ data class Mp4ExportProgress(
     val fraction: Float
 )
 
+enum class Mp4ExportMode {
+    DIRECT_COPY,
+    LOSSLESS_REMUX,
+    TRANSCODED_H264_AAC
+}
+
 data class Mp4ExportResult(
     val fileName: String,
     val sizeBytes: Long,
     val hasAudio: Boolean,
-    val directCopied: Boolean
+    val mode: Mp4ExportMode
 )
 
 /**
- * Pure JVM-testable helpers for MP4 export planning, filename generation, and timestamp normalization.
+ * Pure JVM-testable helpers for MP4 export planning, codec routing, filename generation,
+ * and timestamp normalization.
  */
 object Mp4ExportPlanner {
 
@@ -112,6 +135,23 @@ object Mp4ExportPlanner {
     }
 
     /**
+     * Routes export between instant lossless remux (`video/avc` + optional `audio/mp4a-latm`)
+     * and compatible H.264/AAC transcoding (for HEVC, AV1, FLAC/Opus, or explicit user request).
+     */
+    fun shouldAutoTranscodeToH264(
+        videoMime: String?,
+        audioMime: String?,
+        forceCompatibleH264: Boolean
+    ): Boolean {
+        if (forceCompatibleH264) return true
+        val vMime = videoMime?.lowercase().orEmpty()
+        if (vMime.isBlank()) return false
+        val isAvc = vMime == "video/avc"
+        val isAacOrAbsent = audioMime.isNullOrBlank() || audioMime.lowercase() == "audio/mp4a-latm"
+        return !(isAvc && isAacOrAbsent)
+    }
+
+    /**
      * Computes a non-negative shift offset so both video & audio tracks start >= 0us
      * while preserving exact A/V sync (handles AAC negative priming timestamps cleanly).
      */
@@ -138,37 +178,38 @@ object Mp4ExportPlanner {
         return (currentPtsUs.toDouble() / totalDurationUs.toDouble()).toFloat().coerceIn(0f, 1f)
     }
 
-    fun isDirectMp4CopyPossible(videoPath: String, audioPath: String): Boolean {
-        return videoPath.endsWith(".mp4", ignoreCase = true) && audioPath.isBlank()
+    fun isDirectMp4CopyPossible(videoPath: String, audioPath: String, forceCompatibleH264: Boolean = false): Boolean {
+        return !forceCompatibleH264 && videoPath.endsWith(".mp4", ignoreCase = true) && audioPath.isBlank()
     }
 
     fun friendlyCodecError(mime: String?): String {
         val m = mime.orEmpty()
         return when {
             m.contains("av01", ignoreCase = true) ->
-                "当前系统版本不支持无损封装 AV1 编码，请在缓存时选择 1080P/720P（AVC/H.264）后再导出 MP4"
+                "当前设备不支持封装或转码 AV1 编码，建议以 1080P/720P（AVC/H.264）重新缓存后再导出 MP4"
             m.isNotBlank() ->
-                "当前设备不支持封装该编码格式（$m）"
+                "当前设备不支持导出该编码格式（$m）"
             else ->
-                "封装 MP4 失败，本地音视频文件可能已损坏或不完整"
+                "导出 MP4 失败，本地音视频文件可能已损坏或不完整"
         }
     }
 }
 
 /**
- * Losslessly remuxes Bilibili DASH (`video.m4s` + `audio.m4s`) into a universal standard `.mp4`
- * using Android's built-in MediaExtractor + MediaMuxer (zero re-encoding, original quality, zero APK bloat).
+ * Hybrid MP4 exporter combining the best of both worlds:
+ * 1. Fast lossless path (`MediaExtractor` + `MediaMuxer`): zero re-encoding, original quality,
+ *    instant for AVC/H.264 + AAC DASH caches and single `.mp4` files.
+ * 2. Universal compatibility fallback (`Media3 Transformer`): automatically transcodes HEVC / AV1 /
+ *    non-AAC caches (or when user enables force-compatible mode) into share-friendly H.264 + AAC MP4.
  */
+@OptIn(UnstableApi::class)
 class Mp4ExportManager(private val context: Context) {
 
-    /**
-     * Remuxes [source] into a seekable temporary `.mp4` inside `cacheDir/mp4_exports/`.
-     * Caller owns deleting the returned file after streaming it to MediaStore / SAF.
-     */
-    suspend fun remuxToTempMp4(
+    suspend fun exportToTempMp4(
         source: Mp4ExportSource,
+        forceCompatibleH264: Boolean = false,
         onProgress: (Mp4ExportProgress) -> Unit = {}
-    ): Pair<File, Mp4ExportResult> = withContext(Dispatchers.IO) {
+    ): Pair<File, Mp4ExportResult> {
         val videoFile = File(source.videoFilePath)
         if (!videoFile.exists() || videoFile.length() == 0L) {
             throw IOException("本地视频文件不存在或为空")
@@ -176,11 +217,14 @@ class Mp4ExportManager(private val context: Context) {
         val audioFile = source.audioFilePath.takeIf { it.isNotBlank() }?.let(::File)
             ?.takeIf { it.exists() && it.length() > 0L }
 
-        val exportDir = File(context.cacheDir, "mp4_exports").apply { mkdirs() }
-        // Clean stale temp files older than 10 minutes
-        val staleCutoff = System.currentTimeMillis() - 10 * 60 * 1000L
-        exportDir.listFiles()?.forEach { old ->
-            if (old.isFile && old.lastModified() < staleCutoff) old.delete()
+        val exportDir = withContext(Dispatchers.IO) {
+            File(context.cacheDir, "mp4_exports").apply {
+                mkdirs()
+                val staleCutoff = System.currentTimeMillis() - 10 * 60 * 1000L
+                listFiles()?.forEach { old ->
+                    if (old.isFile && old.lastModified() < staleCutoff) old.delete()
+                }
+            }
         }
 
         val fileName = Mp4ExportPlanner.buildExportFileName(
@@ -190,25 +234,105 @@ class Mp4ExportManager(private val context: Context) {
             partTitle = source.partTitle
         )
 
-        if (Mp4ExportPlanner.isDirectMp4CopyPossible(videoFile.absolutePath, audioFile?.absolutePath.orEmpty())) {
-            onProgress(Mp4ExportProgress("检测到完整 MP4 文件，正在快速准备...", 0.85f))
+        // 1. Direct copy for already-muxed single .mp4 files
+        if (Mp4ExportPlanner.isDirectMp4CopyPossible(videoFile.absolutePath, audioFile?.absolutePath.orEmpty(), forceCompatibleH264)) {
             val tmpCopy = File(exportDir, "export_${System.currentTimeMillis()}.mp4")
-            try {
-                copyFileWithProgress(videoFile, tmpCopy) { frac ->
-                    onProgress(Mp4ExportProgress("正在复制 MP4 (${(frac * 100).toInt()}%)...", frac * 0.85f))
+            return withContext(Dispatchers.IO) {
+                try {
+                    onProgress(Mp4ExportProgress("检测到完整 MP4 文件，正在快速准备...", 0.05f))
+                    copyFileWithProgress(videoFile, tmpCopy) { frac ->
+                        onProgress(Mp4ExportProgress("正在复制 MP4 (${(frac * 100).toInt()}%)...", frac * 0.83f))
+                    }
+                    tmpCopy to Mp4ExportResult(
+                        fileName = fileName,
+                        sizeBytes = tmpCopy.length(),
+                        hasAudio = true,
+                        mode = Mp4ExportMode.DIRECT_COPY
+                    )
+                } catch (t: Throwable) {
+                    tmpCopy.delete()
+                    throw t
                 }
-                return@withContext tmpCopy to Mp4ExportResult(
-                    fileName = fileName,
-                    sizeBytes = tmpCopy.length(),
-                    hasAudio = true,
-                    directCopied = true
-                )
-            } catch (t: Throwable) {
-                tmpCopy.delete()
-                throw t
             }
         }
 
+        // 2. Probe source track MIME types to route between lossless fast remux and H.264/AAC transcode
+        val (videoMime, audioMime) = withContext(Dispatchers.IO) { probeMimes(videoFile, audioFile) }
+        val needTranscode = Mp4ExportPlanner.shouldAutoTranscodeToH264(
+            videoMime = videoMime,
+            audioMime = audioMime,
+            forceCompatibleH264 = forceCompatibleH264
+        )
+
+        if (!needTranscode) {
+            try {
+                return remuxLosslessToTempMp4(
+                    exportDir = exportDir,
+                    fileName = fileName,
+                    videoFile = videoFile,
+                    audioFile = audioFile,
+                    durationSec = source.durationSec,
+                    onProgress = onProgress
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Fall back gracefully to Media3 Transformer if MediaMuxer rejects OEM/container quirks
+                onProgress(Mp4ExportProgress("无损封装不兼容，自动切换 H.264 兼容转码...", 0.05f))
+            }
+        } else {
+            val reason = if (forceCompatibleH264) "按兼容模式转码" else "检测到 $videoMime，自动转为通用"
+            onProgress(Mp4ExportProgress("$reason H.264 / AAC...", 0.04f))
+        }
+
+        return transcodeWithTransformerToTempMp4(
+            exportDir = exportDir,
+            fileName = fileName,
+            videoFile = videoFile,
+            audioFile = audioFile,
+            videoMimeFallback = videoMime,
+            onProgress = onProgress
+        )
+    }
+
+    private fun probeMimes(videoFile: File, audioFile: File?): Pair<String?, String?> {
+        var vMime: String? = null
+        var aMime: String? = null
+        val ve = MediaExtractor()
+        try {
+            ve.setDataSource(videoFile.absolutePath)
+            findTrackByPrefix(ve, "video/")?.let { idx ->
+                vMime = ve.getTrackFormat(idx).getString(MediaFormat.KEY_MIME)
+            }
+        } catch (_: Throwable) {
+            // Let remux/transformer surface the detailed error
+        } finally {
+            runCatching { ve.release() }
+        }
+        if (audioFile != null) {
+            val ae = MediaExtractor()
+            try {
+                ae.setDataSource(audioFile.absolutePath)
+                findTrackByPrefix(ae, "audio/")?.let { idx ->
+                    aMime = ae.getTrackFormat(idx).getString(MediaFormat.KEY_MIME)
+                }
+            } catch (_: Throwable) {
+                // Ignored here
+            } finally {
+                runCatching { ae.release() }
+            }
+        }
+        return vMime to aMime
+    }
+
+    private suspend fun remuxLosslessToTempMp4(
+        exportDir: File,
+        fileName: String,
+        videoFile: File,
+        audioFile: File?,
+        durationSec: Int,
+        onProgress: (Mp4ExportProgress) -> Unit
+    ): Pair<File, Mp4ExportResult> = withContext(Dispatchers.IO) {
         val tempMp4 = File(exportDir, "mux_${System.currentTimeMillis()}.mp4")
         val videoExtractor = MediaExtractor()
         var audioExtractor: MediaExtractor? = null
@@ -218,7 +342,7 @@ class Mp4ExportManager(private val context: Context) {
         var selectedAudioMime: String? = null
 
         try {
-            onProgress(Mp4ExportProgress("正在解析音视频轨道...", 0.03f))
+            onProgress(Mp4ExportProgress("正在无损解析音视频轨道...", 0.03f))
             videoExtractor.setDataSource(videoFile.absolutePath)
             val vTrackIdx = findTrackByPrefix(videoExtractor, "video/")
                 ?: throw IOException("未在本地视频文件中找到视频轨道")
@@ -263,12 +387,11 @@ class Mp4ExportManager(private val context: Context) {
             val totalDurationUs = maxOf(
                 videoFormat.longOrDefault(MediaFormat.KEY_DURATION, 0L),
                 audioFormat?.longOrDefault(MediaFormat.KEY_DURATION, 0L) ?: 0L,
-                source.durationSec.toLong() * 1_000_000L
+                durationSec.toLong() * 1_000_000L
             )
 
             var vTimeRaw = videoExtractor.sampleTime
             var aTimeRaw = audioExtractor?.sampleTime ?: -1L
-            // Also check for non-zero sample size when sampleTime is negative (rare priming edge case)
             val hasInitialVideo = vTimeRaw >= 0L || videoExtractor.sampleSize >= 0
             val hasInitialAudio = audioExtractor != null && (aTimeRaw >= 0L || audioExtractor!!.sampleSize >= 0)
             val ptsShiftUs = Mp4ExportPlanner.computePtsShiftUs(
@@ -370,7 +493,7 @@ class Mp4ExportManager(private val context: Context) {
                 fileName = fileName,
                 sizeBytes = tempMp4.length(),
                 hasAudio = muxAudioTrack >= 0,
-                directCopied = false
+                mode = Mp4ExportMode.LOSSLESS_REMUX
             )
         } catch (ce: CancellationException) {
             tempMp4.delete()
@@ -386,6 +509,121 @@ class Mp4ExportManager(private val context: Context) {
                 runCatching { muxer.release() }
             }
         }
+    }
+
+    /**
+     * Hardware-accelerated compatibility path powered by Media3 Transformer (merged from v1.0.15),
+     * producing universal H.264 / AAC MP4 even when the cached Bilibili stream is HEVC or AV1.
+     */
+    private suspend fun transcodeWithTransformerToTempMp4(
+        exportDir: File,
+        fileName: String,
+        videoFile: File,
+        audioFile: File?,
+        videoMimeFallback: String?,
+        onProgress: (Mp4ExportProgress) -> Unit
+    ): Pair<File, Mp4ExportResult> = withContext(Dispatchers.Main.immediate) {
+        val tempFile = File.createTempFile("transcode_", ".mp4", exportDir)
+        val composition = buildTransformerComposition(videoFile, audioFile)
+        val transformer = Transformer.Builder(context)
+            .setVideoMimeType(MimeTypes.VIDEO_H264)
+            .setAudioMimeType(MimeTypes.AUDIO_AAC)
+            .build()
+
+        val exportFailure = CompletableDeferred<ExportException?>()
+        val listener = object : Transformer.Listener {
+            override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                exportFailure.complete(null)
+            }
+
+            override fun onError(
+                composition: Composition,
+                exportResult: ExportResult,
+                exportException: ExportException
+            ) {
+                exportFailure.complete(exportException)
+            }
+        }
+        transformer.addListener(listener)
+
+        try {
+            transformer.start(composition, tempFile.absolutePath)
+            val progressHolder = ProgressHolder()
+            while (coroutineContext.isActive && !exportFailure.isCompleted) {
+                when (transformer.getProgress(progressHolder)) {
+                    Transformer.PROGRESS_STATE_AVAILABLE -> {
+                        val pct = progressHolder.progress.coerceIn(0, 100)
+                        onProgress(
+                            Mp4ExportProgress(
+                                message = "正在兼容转码 H.264 / AAC ($pct%)...",
+                                fraction = 0.05f + (pct / 100f) * 0.78f
+                            )
+                        )
+                    }
+                    Transformer.PROGRESS_STATE_WAITING_FOR_AVAILABILITY -> {
+                        onProgress(Mp4ExportProgress("正在分析本地音视频流...", 0.05f))
+                    }
+                }
+                delay(300L)
+            }
+            if (!coroutineContext.isActive) {
+                throw CancellationException("MP4 导出已取消")
+            }
+            exportFailure.await()?.let { error ->
+                val hint = Mp4ExportPlanner.friendlyCodecError(videoMimeFallback)
+                throw IOException("$hint (${error.message ?: error.errorCodeName})", error)
+            }
+            if (!tempFile.exists() || tempFile.length() <= 0L) {
+                throw IOException("兼容转码输出为空")
+            }
+            tempFile to Mp4ExportResult(
+                fileName = fileName,
+                sizeBytes = tempFile.length(),
+                hasAudio = audioFile != null,
+                mode = Mp4ExportMode.TRANSCODED_H264_AAC
+            )
+        } catch (ce: CancellationException) {
+            withContext(NonCancellable + Dispatchers.Main.immediate) {
+                runCatching { transformer.cancel() }
+            }
+            tempFile.delete()
+            throw ce
+        } catch (t: Throwable) {
+            tempFile.delete()
+            throw t
+        } finally {
+            withContext(NonCancellable + Dispatchers.Main.immediate) {
+                runCatching { transformer.removeListener(listener) }
+            }
+        }
+    }
+
+    private fun buildTransformerComposition(videoFile: File, audioFile: File?): Composition {
+        val videoMediaItem = MediaItem.Builder()
+            .setUri(Uri.fromFile(videoFile))
+            .setMimeType(MimeTypes.VIDEO_MP4)
+            .build()
+
+        if (audioFile == null) {
+            val item = EditedMediaItem.Builder(videoMediaItem).build()
+            return Composition.Builder(EditedMediaItemSequence.Builder(item).build()).build()
+        }
+
+        val videoOnlyItem = EditedMediaItem.Builder(videoMediaItem)
+            .setRemoveAudio(true)
+            .build()
+        val audioMediaItem = MediaItem.Builder()
+            .setUri(Uri.fromFile(audioFile))
+            .setMimeType(MimeTypes.AUDIO_MP4)
+            .build()
+        val audioOnlyItem = EditedMediaItem.Builder(audioMediaItem)
+            .setRemoveVideo(true)
+            .build()
+
+        return Composition.Builder(
+            EditedMediaItemSequence.Builder(videoOnlyItem).build(),
+            EditedMediaItemSequence.Builder(audioOnlyItem).build()
+        ).build()
     }
 
     suspend fun streamFileToOutput(
