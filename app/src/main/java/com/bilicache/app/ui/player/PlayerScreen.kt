@@ -274,6 +274,23 @@ fun PlayerScreen(
     var controlsVisible by remember { mutableStateOf(true) }
     var hudText by remember { mutableStateOf<String?>(null) }
 
+    // ExoPlayer stays in STATE_ENDED after reaching the end. Calling play() alone does
+    // not rewind it, so every play button (center overlay and seek row) must restart
+    // from the beginning when the current item has finished.
+    fun togglePlayback() {
+        if (exoPlayer.isPlaying) {
+            exoPlayer.pause()
+            return
+        }
+
+        if (exoPlayer.playbackState == Player.STATE_ENDED) {
+            exoPlayer.seekTo(0L)
+            clock.posMs = 0L
+            seekRevision++
+        }
+        exoPlayer.play()
+    }
+
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
@@ -480,7 +497,7 @@ fun PlayerScreen(
                 exoPlayer = exoPlayer,
                 clock = clock,
                 onSingleTap = { controlsVisible = !controlsVisible },
-                onTogglePlay = { if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play() },
+                onTogglePlay = { togglePlayback() },
                 onSeekTo = { pos ->
                     exoPlayer.seekTo(pos)
                     clock.posMs = pos
@@ -523,7 +540,7 @@ fun PlayerScreen(
                     hasDanmaku = danmakus.isNotEmpty(),
                     isFullscreen = isFullscreen,
                     onBack = { if (isFullscreen) isFullscreen = false else onBack() },
-                    onTogglePlay = { if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play() },
+                    onTogglePlay = { togglePlayback() },
                     onSeek = { pos ->
                         exoPlayer.seekTo(pos)
                         clock.posMs = pos

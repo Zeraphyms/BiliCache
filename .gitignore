@@ -24,3 +24,7 @@ Thumbs.db
 *.dex
 *.keystore
 *.jks
+
+# Local BiliCache signing credentials
+/BiliCache-签名密钥信息.txt
+/keystore.properties
