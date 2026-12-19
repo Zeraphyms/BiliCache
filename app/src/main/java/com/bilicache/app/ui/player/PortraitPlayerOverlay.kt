@@ -452,28 +452,32 @@ fun PortraitPlayerOverlay(
                         .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.82f))))
                 )
 
-                // Single collapsed expandable settings button in the top-right corner
+                // Bare top-right expandable settings icon (no circle or white ring, subtle dark shadow for bright frames)
                 IconButton(
                     onClick = { onMenuExpandedChange(!menuExpanded) },
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .statusBarsPadding()
-                        .padding(top = 8.dp, end = 12.dp)
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = if (menuExpanded) 0.62f else 0.36f))
-                        .border(
-                            width = 0.7.dp,
-                            color = Color.White.copy(alpha = if (menuExpanded) 0.42f else 0.18f),
-                            shape = CircleShape
-                        )
+                        .padding(top = 6.dp, end = 6.dp)
+                        .size(40.dp)
                 ) {
-                    Icon(
-                        imageVector = if (menuExpanded) Icons.Default.Close else Icons.Default.MoreVert,
-                        contentDescription = if (menuExpanded) "收起设置" else "展开播放设置",
-                        tint = Color.White.copy(alpha = 0.94f),
-                        modifier = Modifier.size(20.dp)
-                    )
+                    val iconVec = if (menuExpanded) Icons.Default.Close else Icons.Default.MoreVert
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = iconVec,
+                            contentDescription = null,
+                            tint = Color.Black.copy(alpha = 0.45f),
+                            modifier = Modifier
+                                .offset(y = 1.dp)
+                                .size(24.dp)
+                        )
+                        Icon(
+                            imageVector = iconVec,
+                            contentDescription = if (menuExpanded) "收起设置" else "展开播放设置",
+                            tint = Color.White.copy(alpha = 0.94f),
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
                 }
 
                 // Bottom-left Video Info Block
