@@ -1411,15 +1411,22 @@ private fun BiliPlayerControlsOverlay(
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(4.dp))
-                        .background(if (showDanmaku) BiliPink.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.2f))
+                        .background(Color.White.copy(alpha = if (showDanmaku) 0.24f else 0.12f))
+                        .then(
+                            if (showDanmaku) {
+                                Modifier.border(0.6.dp, Color.White.copy(alpha = 0.30f), RoundedCornerShape(4.dp))
+                            } else {
+                                Modifier
+                            }
+                        )
                         .clickable { onToggleDanmaku() }
                         .padding(horizontal = 7.dp, vertical = 3.dp)
                 ) {
                     Text(
                         text = if (showDanmaku) "弹 开" else "弹 关",
-                        color = Color.White,
+                        color = Color.White.copy(alpha = if (showDanmaku) 0.95f else 0.55f),
                         fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = if (showDanmaku) FontWeight.Medium else FontWeight.Normal
                     )
                 }
                 Spacer(Modifier.width(6.dp))

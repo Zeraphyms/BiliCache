@@ -479,15 +479,22 @@ fun PortraitPlayerOverlay(
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(12.dp))
-                                .background(if (showDanmaku) BiliPink.copy(alpha = 0.85f) else Color.Black.copy(alpha = 0.35f))
+                                .background(Color.Black.copy(alpha = if (showDanmaku) 0.38f else 0.26f))
+                                .then(
+                                    if (showDanmaku) {
+                                        Modifier.border(0.7.dp, Color.White.copy(alpha = 0.32f), RoundedCornerShape(12.dp))
+                                    } else {
+                                        Modifier
+                                    }
+                                )
                                 .clickable { onToggleDanmaku() }
                                 .padding(horizontal = 7.dp, vertical = 4.dp)
                         ) {
                             Text(
                                 text = if (showDanmaku) "弹 开" else "弹 关",
-                                color = Color.White,
+                                color = Color.White.copy(alpha = if (showDanmaku) 0.95f else 0.55f),
                                 fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
+                                fontWeight = if (showDanmaku) FontWeight.Medium else FontWeight.Normal,
                                 maxLines = 1,
                                 softWrap = false
                             )
