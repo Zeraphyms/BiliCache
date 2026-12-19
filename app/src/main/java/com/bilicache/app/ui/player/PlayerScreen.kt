@@ -189,22 +189,33 @@ fun PlayerScreen(
     val activity = context as? Activity
     val scope = rememberCoroutineScope()
 
-    // Mutable activeBvid allows seamless vertical-swipe switching between cached videos without ExoPlayer tear-down
+    // Mutable activeBvid allows seamless vertical-swipe switching without ExoPlayer tear-down.
+    // Freeze session playlist order so Room emissions never jump or ping-pong the swipe queue!
     var activeBvid by remember(bvid) { mutableStateOf(bvid) }
     val allLibraryVideos by container.database.videoDao().observeAllVideos().collectAsState(initial = emptyList())
-    val playableBvids = remember(allLibraryVideos) {
+    val livePlayableBvids = remember(allLibraryVideos) {
         allLibraryVideos
             .filter { it.status == CacheStatus.COMPLETED.name || it.videoFilePath.isNotBlank() }
             .map { it.bvid }
     }
+    var playableBvids by remember(bvid) { mutableStateOf<List<String>>(emptyList()) }
+    LaunchedEffect(livePlayableBvids) {
+        playableBvids = PortraitModeHelper.mergeSessionPlaylistOrder(playableBvids, livePlayableBvids)
+    }
 
     val video by container.database.videoDao().observeVideo(activeBvid).collectAsState(initial = null)
-    val pages by container.database.videoDao().observePages(activeBvid).collectAsState(initial = emptyList())
+    val pagesEmission by remember(activeBvid) {
+        container.database.videoDao().observePages(activeBvid).map { list -> activeBvid to list }
+    }.collectAsState(initial = null)
     val settings by container.settingsStore.settings.collectAsState()
     val activeTasks by container.cacheEngine.activeTasks.collectAsState()
     val mp4ExportController = rememberMp4ExportController(container)
 
-    val oid = video?.aid ?: 0L
+    val videoObjRaw = video
+    val videoMatchesActive = videoObjRaw?.bvid == activeBvid
+    val pagesLoadedForActive = pagesEmission?.first == activeBvid
+    val pages = if (pagesLoadedForActive) pagesEmission?.second.orEmpty() else emptyList()
+    val oid = if (videoMatchesActive) videoObjRaw?.aid ?: 0L else 0L
     var sortMode by remember { mutableStateOf(CommentSortMode.HOT) }
 
     // Precompute all @Immutable CommentUiItems on Dispatchers.Default (ZERO main-thread JSON/regex/date work!)
@@ -234,14 +245,12 @@ fun PlayerScreen(
         }
     }.collectAsState(initial = CommentListSnapshot())
 
-    val videoObjRaw = video
-    val videoMatchesActive = videoObjRaw?.bvid == activeBvid
-
-    // Current selected page (multi-P support)
+    // Current selected page (multi-P support; guarded strictly by activeBvid so stale pages never leak!)
     var currentCid by remember(activeBvid) { mutableLongStateOf(0L) }
     LaunchedEffect(activeBvid, videoObjRaw?.bvid, videoObjRaw?.cid, videoObjRaw?.lastPlayedCid, pages) {
         if (!videoMatchesActive) return@LaunchedEffect
-        if (currentCid == 0L) {
+        val validCurrent = currentCid > 0L && (pages.isEmpty() || pages.any { it.cid == currentCid })
+        if (!validCurrent) {
             val savedCid = videoObjRaw?.lastPlayedCid ?: 0L
             currentCid = when {
                 savedCid > 0L && pages.any { it.cid == savedCid && it.videoFilePath.isNotBlank() } -> savedCid
@@ -252,9 +261,16 @@ fun PlayerScreen(
     }
 
     val activePage = remember(pages, currentCid) { pages.firstOrNull { it.cid == currentCid } }
-    val activeVideoPath = activePage?.videoFilePath?.ifBlank { video?.videoFilePath.orEmpty() } ?: video?.videoFilePath.orEmpty()
-    val activeAudioPath = activePage?.audioFilePath?.ifBlank { video?.audioFilePath.orEmpty() } ?: video?.audioFilePath.orEmpty()
-    val activeDanmakuPath = activePage?.danmakuFilePath?.ifBlank { video?.danmakuFilePath.orEmpty() } ?: video?.danmakuFilePath.orEmpty()
+    val awaitingMultiPages = videoMatchesActive && !pagesLoadedForActive
+    val activeVideoPath = if (!videoMatchesActive || awaitingMultiPages) "" else {
+        activePage?.videoFilePath?.ifBlank { videoObjRaw?.videoFilePath.orEmpty() } ?: videoObjRaw?.videoFilePath.orEmpty()
+    }
+    val activeAudioPath = if (!videoMatchesActive || awaitingMultiPages) "" else {
+        activePage?.audioFilePath?.ifBlank { videoObjRaw?.audioFilePath.orEmpty() } ?: videoObjRaw?.audioFilePath.orEmpty()
+    }
+    val activeDanmakuPath = if (!videoMatchesActive || awaitingMultiPages) "" else {
+        activePage?.danmakuFilePath?.ifBlank { videoObjRaw?.danmakuFilePath.orEmpty() } ?: videoObjRaw?.danmakuFilePath.orEmpty()
+    }
 
     // Danmaku parsed once off-thread; DanmakuOverlay dynamically schedules lanes for active viewport & settings
     var rawDanmakus by remember { mutableStateOf<List<DanmakuItem>>(emptyList()) }
@@ -371,25 +387,33 @@ fun PlayerScreen(
         exoPlayer.play()
     }
 
+    var activeToast by remember { mutableStateOf<Toast?>(null) }
+
     fun switchToNeighborVideo(step: Int) {
         val nextBvid = PortraitModeHelper.resolveNeighborBvid(playableBvids, activeBvid, step) ?: return
         val outgoingBvid = activeBvid
         val outgoingPos = exoPlayer.currentPosition
         val outgoingCid = currentCid
-        scope.launch(Dispatchers.IO) {
-            if (outgoingPos > 0L) {
+        if (outgoingPos > 0L && outgoingCid > 0L) {
+            scope.launch(Dispatchers.IO) {
                 container.database.videoDao().updatePlaybackPosition(outgoingBvid, outgoingPos, outgoingCid)
             }
         }
+        // Cut outgoing audio/video immediately so old video cannot fire a phantom STATE_ENDED mid-switch
+        exoPlayer.stop()
+        exoPlayer.clearMediaItems()
         activeBvid = nextBvid
         showVerticalComments = false
+        portraitMenuExpanded = false
         clock.posMs = 0L
+        clock.durationMs = 1L
         seekRevision++
         controlsVisible = true
         exoPlayer.playWhenReady = true
         val targetTitle = allLibraryVideos.firstOrNull { it.bvid == nextBvid }?.title.orEmpty()
         if (targetTitle.isNotBlank()) {
-            Toast.makeText(context, "已切换：$targetTitle", Toast.LENGTH_SHORT).show()
+            activeToast?.cancel()
+            activeToast = Toast.makeText(context, "已切换：$targetTitle", Toast.LENGTH_SHORT).also { it.show() }
         }
     }
 
@@ -514,11 +538,12 @@ fun PlayerScreen(
     // Save playback progress when leaving PlayerScreen & release ExoPlayer cleanly
     DisposableEffect(Unit) {
         onDispose {
+            activeToast?.cancel()
             val pos = exoPlayer.currentPosition
             val cidSave = currentCid
             val bvidSave = activeBvid
             scope.launch(Dispatchers.IO) {
-                if (pos > 0L) {
+                if (pos > 0L && cidSave > 0L) {
                     container.database.videoDao().updatePlaybackPosition(bvidSave, pos, cidSave)
                 }
             }
@@ -537,6 +562,10 @@ fun PlayerScreen(
     var selectedRootItem by remember { mutableStateOf<CommentUiItem?>(null) }
     var subReplySortByHot by remember { mutableStateOf(false) }
     var galleryState by remember { mutableStateOf<Pair<List<CommentPicture>, Int>?>(null) }
+    LaunchedEffect(activeBvid) {
+        selectedRootItem = null
+        galleryState = null
+    }
 
     // Load sub-replies for the opened thread on Dispatchers.Default ONLY when sheet is open
     val activeSubReplyItems by produceState(

@@ -159,6 +159,71 @@ internal object PortraitModeHelper {
         return orderedBvids.getOrNull(targetIdx)
     }
 
+    fun mergeSessionPlaylistOrder(
+        currentOrder: List<String>,
+        liveLibraryBvids: List<String>
+    ): List<String> {
+        if (liveLibraryBvids.isEmpty()) return emptyList()
+        if (currentOrder.isEmpty()) return liveLibraryBvids.distinct()
+        val liveSet = liveLibraryBvids.toHashSet()
+        val kept = currentOrder.filter { it in liveSet }
+        val keptSet = kept.toHashSet()
+        val appended = liveLibraryBvids.filter { it !in keptSet }.distinct()
+        return kept + appended
+    }
+
+    /**
+     * Classifies a portrait-mode single-finger drag using CUMULATIVE displacement
+     * (never per-frame delta, which freezes gestures on 90/120/144Hz screens!)
+     * and the initial touch-down X coordinate:
+     * - 0 = undecided yet
+     * - 1 = horizontal precision seek
+     * - 2 = left-edge brightness (outer 15% when swipe enabled, left 50% otherwise)
+     * - 3 = right-edge volume (outer 15% when swipe enabled, right 50% otherwise)
+     * - 4 = vertical swipe prev/next cached video (middle 70%!)
+     */
+    fun classifyPortraitDrag(
+        totalDx: Float,
+        totalDy: Float,
+        touchSlopPx: Float,
+        startXFrac: Float,
+        canSwipeLibrary: Boolean
+    ): Int {
+        val absX = abs(totalDx)
+        val absY = abs(totalDy)
+        val threshold = touchSlopPx.coerceAtLeast(4f)
+        if (absX < threshold && absY < threshold) return 0
+        if (absX > absY * 1.15f) return 1
+        return when {
+            canSwipeLibrary && startXFrac in 0.15f..0.85f -> 4
+            startXFrac < 0.5f -> 2
+            else -> 3
+        }
+    }
+
+    /**
+     * Resolves a completed vertical swipe into:
+     * - +1 (swiped UP -> next video)
+     * - -1 (swiped DOWN -> previous video)
+     * -  0 (cancel)
+     * Triggers on either comfortable drag distance OR quick short flick velocity.
+     */
+    fun resolveVerticalSwipeStep(
+        totalDragY: Float,
+        durationMs: Long,
+        swipeThresholdPx: Float,
+        minFlickDistancePx: Float,
+        minFlickVelocityPxPerSec: Float
+    ): Int {
+        val absY = abs(totalDragY)
+        val passedDistance = absY >= swipeThresholdPx
+        val safeDurMs = durationMs.coerceAtLeast(16L)
+        val velocityPxPerSec = (absY / safeDurMs.toFloat()) * 1000f
+        val passedFlick = absY >= minFlickDistancePx && velocityPxPerSec >= minFlickVelocityPxPerSec
+        if (!passedDistance && !passedFlick) return 0
+        return if (totalDragY < 0f) +1 else -1
+    }
+
     fun formatSeekDeltaHud(targetMs: Long, startMs: Long, durationMs: Long): String {
         val safeDur = durationMs.coerceAtLeast(1L)
         val clamped = targetMs.coerceIn(0L, safeDur)
@@ -184,8 +249,8 @@ private val crispOverlayShadow = Shadow(
  * - Double tap: left -10s, right +10s, center play/pause/replay
  * - Long press anywhere: temporary 2.0x speed fast-forward (release restores previous speed!)
  * - Horizontal drag: precision seek with delta readout
- * - Vertical drag: outer 28% left = brightness, outer 28% right = volume,
- *   middle 44% swipe up/down = next/previous cached video in offline library!
+ * - Vertical drag: outer 15% left = brightness, outer 15% right = volume,
+ *   middle 70% swipe up/down (or quick flick!) = next/previous cached video in offline library!
  */
 @Composable
 fun PortraitGestureLayer(
@@ -206,7 +271,12 @@ fun PortraitGestureLayer(
 ) {
     val audioManager = remember(context) { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     val haptic = LocalHapticFeedback.current
-    val swipeThresholdPx = with(LocalDensity.current) { 78.dp.toPx() }
+    val density = LocalDensity.current
+    val swipeThresholdPx = with(density) { 56.dp.toPx() }
+    val minFlickDistancePx = with(density) { 26.dp.toPx() }
+    val minFlickVelocityPxPerSec = with(density) { 420.dp.toPx() }
+    val dragClassifySlopPx = with(density) { 6.dp.toPx() }
+    val boundaryHintPx = with(density) { 18.dp.toPx() }
 
     val latestOnSingleTap by rememberUpdatedState(onSingleTap)
     val latestOnTogglePlay by rememberUpdatedState(onTogglePlay)
@@ -221,11 +291,14 @@ fun PortraitGestureLayer(
 
     // 0=none, 1=seek, 2=brightness, 3=volume, 4=swipe video
     var dragMode by remember { mutableIntStateOf(0) }
+    var dragStartX by remember { mutableFloatStateOf(0f) }
+    var dragStartTimeNanos by remember { mutableLongStateOf(0L) }
+    var totalDragX by remember { mutableFloatStateOf(0f) }
+    var totalDragY by remember { mutableFloatStateOf(0f) }
     var seekStartMs by remember { mutableLongStateOf(0L) }
     var seekTargetMs by remember { mutableLongStateOf(0L) }
     var startBrightness by remember { mutableFloatStateOf(0.5f) }
     var startVolume by remember { mutableFloatStateOf(0.5f) }
-    var verticalDragSum by remember { mutableFloatStateOf(0f) }
     var longPressBoosted by remember { mutableStateOf(false) }
 
     Box(
@@ -271,9 +344,12 @@ fun PortraitGestureLayer(
             }
             .pointerInput(Unit) {
                 detectDragGestures(
-                    onDragStart = {
+                    onDragStart = { startOffset ->
                         dragMode = 0
-                        verticalDragSum = 0f
+                        dragStartX = startOffset.x
+                        dragStartTimeNanos = System.nanoTime()
+                        totalDragX = 0f
+                        totalDragY = 0f
                         seekStartMs = exoPlayer.currentPosition.coerceAtLeast(0L)
                         seekTargetMs = seekStartMs
                         val attrs = activity?.window?.attributes
@@ -285,23 +361,24 @@ fun PortraitGestureLayer(
                     onDrag = { change, dragAmount ->
                         if (longPressBoosted || latestIsTransforming) {
                             dragMode = 0
-                            verticalDragSum = 0f
+                            totalDragX = 0f
+                            totalDragY = 0f
                             return@detectDragGestures
                         }
+                        change.consume()
                         val w = size.width.toFloat().coerceAtLeast(1f)
                         val h = size.height.toFloat().coerceAtLeast(1f)
+                        totalDragX += dragAmount.x
+                        totalDragY += dragAmount.y
                         if (dragMode == 0) {
-                            if (abs(dragAmount.x) > abs(dragAmount.y) && abs(dragAmount.x) > 5f) {
-                                dragMode = 1
-                            } else if (abs(dragAmount.y) > 5f) {
-                                val xFrac = change.position.x / w
-                                val canSwipeLibrary = latestHasPrev || latestHasNext
-                                dragMode = when {
-                                    canSwipeLibrary && xFrac in 0.26f..0.74f -> 4
-                                    xFrac < 0.5f -> 2
-                                    else -> 3
-                                }
-                            }
+                            val canSwipeLibrary = latestHasPrev || latestHasNext
+                            dragMode = PortraitModeHelper.classifyPortraitDrag(
+                                totalDx = totalDragX,
+                                totalDy = totalDragY,
+                                touchSlopPx = dragClassifySlopPx,
+                                startXFrac = (dragStartX / w).coerceIn(0f, 1f),
+                                canSwipeLibrary = canSwipeLibrary
+                            )
                         }
                         when (dragMode) {
                             1 -> {
@@ -326,16 +403,15 @@ fun PortraitGestureLayer(
                                 latestOnHudUpdate("音量 ${(startVolume * 100).toInt()}%")
                             }
                             4 -> {
-                                verticalDragSum += dragAmount.y
                                 val msg = when {
-                                    verticalDragSum <= -swipeThresholdPx ->
+                                    totalDragY <= -swipeThresholdPx ->
                                         if (latestHasNext) "↑ 松手切换下一条缓存视频" else "已是最后一条缓存视频"
-                                    verticalDragSum >= swipeThresholdPx ->
+                                    totalDragY >= swipeThresholdPx ->
                                         if (latestHasPrev) "↓ 松手切换上一条缓存视频" else "已是第一条缓存视频"
-                                    verticalDragSum < -14f ->
-                                        if (latestHasNext) "↑ 继续上滑切下一条" else null
-                                    verticalDragSum > 14f ->
-                                        if (latestHasPrev) "↓ 继续下滑切上一条" else null
+                                    totalDragY < -boundaryHintPx ->
+                                        if (latestHasNext) "↑ 继续上滑切下一条" else "已是最后一条缓存视频"
+                                    totalDragY > boundaryHintPx ->
+                                        if (latestHasPrev) "↓ 继续下滑切上一条" else "已是第一条缓存视频"
                                     else -> null
                                 }
                                 latestOnHudUpdate(msg)
@@ -347,21 +423,32 @@ fun PortraitGestureLayer(
                             when (dragMode) {
                                 1 -> latestOnSeekTo(seekTargetMs)
                                 4 -> {
-                                    if (verticalDragSum <= -swipeThresholdPx && latestHasNext) {
-                                        latestOnSwitchNeighbor(+1)
-                                    } else if (verticalDragSum >= swipeThresholdPx && latestHasPrev) {
-                                        latestOnSwitchNeighbor(-1)
+                                    val elapsedMs = ((System.nanoTime() - dragStartTimeNanos) / 1_000_000L).coerceAtLeast(1L)
+                                    val step = PortraitModeHelper.resolveVerticalSwipeStep(
+                                        totalDragY = totalDragY,
+                                        durationMs = elapsedMs,
+                                        swipeThresholdPx = swipeThresholdPx,
+                                        minFlickDistancePx = minFlickDistancePx,
+                                        minFlickVelocityPxPerSec = minFlickVelocityPxPerSec
+                                    )
+                                    when {
+                                        step > 0 && latestHasNext -> latestOnSwitchNeighbor(+1)
+                                        step < 0 && latestHasPrev -> latestOnSwitchNeighbor(-1)
+                                        step > 0 -> latestOnHudUpdate("已是最后一条缓存视频")
+                                        step < 0 -> latestOnHudUpdate("已是第一条缓存视频")
                                     }
                                 }
                             }
                         }
                         dragMode = 0
-                        verticalDragSum = 0f
+                        totalDragX = 0f
+                        totalDragY = 0f
                         if (!latestIsTransforming) latestOnHudUpdate(null)
                     },
                     onDragCancel = {
                         dragMode = 0
-                        verticalDragSum = 0f
+                        totalDragX = 0f
+                        totalDragY = 0f
                         if (!latestIsTransforming) latestOnHudUpdate(null)
                     }
                 )

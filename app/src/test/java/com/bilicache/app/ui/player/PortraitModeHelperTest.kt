@@ -96,4 +96,88 @@ class PortraitModeHelperTest {
             PortraitModeHelper.resolveOnEndedAction(PlaybackEndBehavior.PAUSE, hasNextVideo = true)
         )
     }
+
+    @Test
+    fun `mergeSessionPlaylistOrder freezes swipe queue order even when Room reorders by updatedAt`() {
+        val initial = PortraitModeHelper.mergeSessionPlaylistOrder(emptyList(), listOf("A", "B", "C"))
+        assertEquals(listOf("A", "B", "C"), initial)
+
+        // Simulate Room re-emitting [B, A, C] after saving B's position during swipe
+        val afterReorder = PortraitModeHelper.mergeSessionPlaylistOrder(initial, listOf("B", "A", "C"))
+        assertEquals(listOf("A", "B", "C"), afterReorder)
+
+        // Deleted video removed, newly cached video D appended without shuffling existing order
+        val afterDeleteAndAdd = PortraitModeHelper.mergeSessionPlaylistOrder(afterReorder, listOf("D", "C", "A"))
+        assertEquals(listOf("A", "C", "D"), afterDeleteAndAdd)
+    }
+
+    @Test
+    fun `classifyPortraitDrag uses cumulative displacement and wider 70 percent swipe zone`() {
+        // Still under touch slop -> undecided
+        assertEquals(
+            0,
+            PortraitModeHelper.classifyPortraitDrag(totalDx = 2f, totalDy = 4f, touchSlopPx = 12f, startXFrac = 0.5f, canSwipeLibrary = true)
+        )
+        // Cumulative slow 120Hz vertical drag (many small frames summing past slop) -> swipe video (4), NOT frozen!
+        assertEquals(
+            4,
+            PortraitModeHelper.classifyPortraitDrag(totalDx = 3f, totalDy = -18f, touchSlopPx = 12f, startXFrac = 0.78f, canSwipeLibrary = true)
+        )
+        // Outer 15% left -> brightness (2), outer 15% right -> volume (3)
+        assertEquals(
+            2,
+            PortraitModeHelper.classifyPortraitDrag(totalDx = 0f, totalDy = -24f, touchSlopPx = 12f, startXFrac = 0.10f, canSwipeLibrary = true)
+        )
+        assertEquals(
+            3,
+            PortraitModeHelper.classifyPortraitDrag(totalDx = 0f, totalDy = -24f, touchSlopPx = 12f, startXFrac = 0.90f, canSwipeLibrary = true)
+        )
+        // Single video fallback splits 50/50 between brightness and volume
+        assertEquals(
+            3,
+            PortraitModeHelper.classifyPortraitDrag(totalDx = 0f, totalDy = -24f, touchSlopPx = 12f, startXFrac = 0.65f, canSwipeLibrary = false)
+        )
+        // Clearly horizontal drag -> seek (1)
+        assertEquals(
+            1,
+            PortraitModeHelper.classifyPortraitDrag(totalDx = 30f, totalDy = -6f, touchSlopPx = 12f, startXFrac = 0.5f, canSwipeLibrary = true)
+        )
+    }
+
+    @Test
+    fun `resolveVerticalSwipeStep supports both distance threshold and quick short flicks`() {
+        // Long drag UP -> next (+1)
+        assertEquals(
+            +1,
+            PortraitModeHelper.resolveVerticalSwipeStep(
+                totalDragY = -200f,
+                durationMs = 450L,
+                swipeThresholdPx = 168f,
+                minFlickDistancePx = 78f,
+                minFlickVelocityPxPerSec = 1260f
+            )
+        )
+        // Short FAST flick DOWN -> prev (-1)
+        assertEquals(
+            -1,
+            PortraitModeHelper.resolveVerticalSwipeStep(
+                totalDragY = 100f,
+                durationMs = 70L,
+                swipeThresholdPx = 168f,
+                minFlickDistancePx = 78f,
+                minFlickVelocityPxPerSec = 1260f
+            )
+        )
+        // Short SLOW drag -> cancel (0)
+        assertEquals(
+            0,
+            PortraitModeHelper.resolveVerticalSwipeStep(
+                totalDragY = -100f,
+                durationMs = 400L,
+                swipeThresholdPx = 168f,
+                minFlickDistancePx = 78f,
+                minFlickVelocityPxPerSec = 1260f
+            )
+        )
+    }
 }

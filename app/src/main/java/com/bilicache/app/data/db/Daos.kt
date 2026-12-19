@@ -46,13 +46,12 @@ interface VideoDao {
     )
 
     @Query(
-        "UPDATE cached_videos SET lastPlayedPosMs = :posMs, lastPlayedCid = :cid, updatedAt = :updatedAt WHERE bvid = :bvid"
+        "UPDATE cached_videos SET lastPlayedPosMs = :posMs, lastPlayedCid = :cid WHERE bvid = :bvid"
     )
     suspend fun updatePlaybackPosition(
         bvid: String,
         posMs: Long,
-        cid: Long,
-        updatedAt: Long = System.currentTimeMillis()
+        cid: Long
     )
 
     @Query("DELETE FROM cached_videos WHERE bvid = :bvid")
