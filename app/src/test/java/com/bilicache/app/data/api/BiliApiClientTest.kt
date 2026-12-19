@@ -291,4 +291,100 @@ class BiliApiClientTest {
         assertTrue(ex502 is BiliApiException)
         assertEquals(502, (ex502 as BiliApiException).code)
     }
+
+    @Test
+    fun `modern browser headers are sent on API requests`() = runTest {
+        server.enqueue(
+            MockResponse().setBody(
+                """
+                {
+                  "code": 0,
+                  "data": { "upper": { "mid": 0 }, "page": { "num": 1, "size": 20, "count": 0 }, "replies": [] }
+                }
+                """.trimIndent()
+            )
+        )
+        client.fetchSubReplies(oid = 888L, rootRpid = 1001L, page = 1)
+        val req = server.takeRequest()
+        assertTrue(req.getHeader("User-Agent").orEmpty().contains("Chrome/134.0.0.0"))
+        assertTrue(req.getHeader("sec-ch-ua").orEmpty().contains("134"))
+        assertEquals("cors", req.getHeader("Sec-Fetch-Mode"))
+        assertEquals("same-site", req.getHeader("Sec-Fetch-Site"))
+    }
+
+    @Test
+    fun `HTTP 412 refreshes device fingerprint once and recovers when retry succeeds`() = runTest {
+        var clearedCount = 0
+        val cookieMap = linkedMapOf("SESSDATA" to "sess_keep", "buvid3" to "stale_b3", "buvid4" to "stale_b4")
+        val baseUrl = server.url("/").toString().trimEnd('/')
+        val retryClient = BiliApiClient(
+            httpClient = OkHttpClient(),
+            cookieProvider = { cookieMap.entries.joinToString("; ") { "${it.key}=${it.value}" } },
+            cookieUpdater = { k, v -> cookieMap[k] = v },
+            onClearDeviceFingerprint = {
+                clearedCount++
+                cookieMap.remove("buvid3")
+                cookieMap.remove("buvid4")
+            },
+            apiBaseUrl = baseUrl,
+            passportBaseUrl = baseUrl,
+            commentBaseUrl = baseUrl,
+            webBaseUrl = baseUrl,
+            autoFpRefreshCooldownMs = 0L
+        )
+
+        // 1. Initial sub-reply call returns 412
+        server.enqueue(MockResponse().setResponseCode(412).setBody("Precondition Failed"))
+        // 2. Homepage warmup returns Set-Cookie with b_nut
+        server.enqueue(MockResponse().setBody("<html>ok</html>").addHeader("Set-Cookie", "b_nut=1700000000; Path=/"))
+        // 3. SPI endpoint returns fresh buvid3/buvid4
+        server.enqueue(MockResponse().setBody("""{"code":0,"data":{"b_3":"fresh_b3","b_4":"fresh_b4"}}"""))
+        // 4. Retried sub-reply call succeeds
+        server.enqueue(
+            MockResponse().setBody(
+                """
+                {
+                  "code": 0,
+                  "data": { "upper": { "mid": 0 }, "page": { "num": 1, "size": 20, "count": 1 }, "replies": [] }
+                }
+                """.trimIndent()
+            )
+        )
+
+        val page = retryClient.fetchSubReplies(oid = 888L, rootRpid = 1001L, page = 1)
+        assertEquals(1, page.totalCount)
+        assertEquals(1, clearedCount)
+        assertEquals("sess_keep", cookieMap["SESSDATA"])
+        assertEquals("fresh_b3", cookieMap["buvid3"])
+        assertEquals("fresh_b4", cookieMap["buvid4"])
+    }
+
+    @Test
+    fun `persistent HTTP 412 reports exact endpoint and IP guidance`() = runTest {
+        val baseUrl = server.url("/").toString().trimEnd('/')
+        val retryClient = BiliApiClient(
+            httpClient = OkHttpClient(),
+            cookieProvider = { "SESSDATA=s; buvid3=b3; buvid4=b4" },
+            cookieUpdater = { _, _ -> },
+            onClearDeviceFingerprint = {},
+            apiBaseUrl = baseUrl,
+            passportBaseUrl = baseUrl,
+            commentBaseUrl = baseUrl,
+            webBaseUrl = baseUrl,
+            autoFpRefreshCooldownMs = 60_000L
+        )
+        // Initial 412 -> warmup home -> spi -> retry 412 -> wbi nav fallback 412
+        repeat(5) {
+            server.enqueue(MockResponse().setResponseCode(412).setBody("Blocked"))
+        }
+
+        val ex = runCatching {
+            retryClient.fetchSubReplies(oid = 888L, rootRpid = 1001L, page = 1)
+        }.exceptionOrNull()
+        assertTrue(ex is BiliApiException)
+        val biliEx = ex as BiliApiException
+        assertEquals(412, biliEx.code)
+        assertTrue("Message should name sub-reply endpoint: ${biliEx.message}", biliEx.message.orEmpty().contains("楼中楼回复"))
+        assertTrue("Message should mention IP/network guidance: ${biliEx.message}", biliEx.message.orEmpty().contains("IP"))
+    }
 }

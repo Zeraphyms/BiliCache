@@ -66,6 +66,28 @@ class BiliCookieStore(context: Context) {
         _isLoggedIn.value = false
     }
 
+    /**
+     * Clears device/browser risk-control fingerprint cookies (e.g. buvid3/buvid4/b_nut)
+     * while keeping user login cookies (SESSDATA, bili_jct, DedeUserID) and offline media intact.
+     */
+    fun clearDeviceFingerprintCookies() = synchronized(lock) {
+        prefs.edit()
+            .remove("buvid3")
+            .remove("buvid4")
+            .remove("b_nut")
+            .remove("b_lsid")
+            .remove("buvid_fp")
+            .remove("buvid_fp_plain")
+            .remove("_uuid")
+            .remove("b_timer")
+            .remove("rpdid")
+            .remove("fingerprint")
+            .remove("CURRENT_FNVAL")
+            .remove("CURRENT_QUALITY")
+            .apply()
+        _isLoggedIn.value = hasSessData()
+    }
+
     companion object {
         fun parseCookieString(raw: String): Map<String, String> {
             val map = LinkedHashMap<String, String>()

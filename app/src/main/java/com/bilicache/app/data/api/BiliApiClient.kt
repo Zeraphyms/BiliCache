@@ -50,13 +50,16 @@ class BiliApiClient(
     private val httpClient: OkHttpClient,
     private val cookieProvider: () -> String,
     private val cookieUpdater: (String, String) -> Unit,
+    private val onClearDeviceFingerprint: (() -> Unit)? = null,
     private val apiBaseUrl: String = "https://api.bilibili.com",
     private val passportBaseUrl: String = "https://passport.bilibili.com",
     private val commentBaseUrl: String = "https://comment.bilibili.com",
-    private val webBaseUrl: String = "https://www.bilibili.com"
+    private val webBaseUrl: String = "https://www.bilibili.com",
+    private val autoFpRefreshCooldownMs: Long = 60_000L
 ) {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val wbiMutex = Mutex()
+    private val warmupMutex = Mutex()
 
     /** Derived API client with strict 20s overall callTimeout so no JSON call can ever hang indefinitely. */
     private val apiHttpClient: OkHttpClient = httpClient.newBuilder()
@@ -81,25 +84,91 @@ class BiliApiClient(
     @Volatile
     private var warmedUp: Boolean = false
 
+    @Volatile
+    private var lastAutoFpRefreshMs: Long = 0L
+
     companion object {
         const val USER_AGENT =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+        const val SEC_CH_UA = "\"Chromium\";v=\"134\", \"Not:A-Brand\";v=\"24\", \"Google Chrome\";v=\"134\""
         const val REFERER = "https://www.bilibili.com/"
     }
 
-    private fun buildRequest(url: String, referer: String = REFERER): Request {
+    private fun buildRequest(
+        url: String,
+        referer: String = REFERER,
+        isDocument: Boolean = false
+    ): Request {
         val builder = Request.Builder()
             .url(url)
             .header("User-Agent", USER_AGENT)
-            .header("Accept", "application/json, text/plain, */*")
             .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-            .header("Referer", referer)
-            .header("Origin", "https://www.bilibili.com")
+            .header("sec-ch-ua", SEC_CH_UA)
+            .header("sec-ch-ua-mobile", "?0")
+            .header("sec-ch-ua-platform", "\"Windows\"")
+        if (isDocument) {
+            builder
+                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .header("Sec-Fetch-Dest", "document")
+                .header("Sec-Fetch-Mode", "navigate")
+                .header("Sec-Fetch-Site", "none")
+        } else {
+            builder
+                .header("Accept", "application/json, text/plain, */*")
+                .header("Referer", referer)
+                .header("Origin", "https://www.bilibili.com")
+                .header("Sec-Fetch-Dest", "empty")
+                .header("Sec-Fetch-Mode", "cors")
+                .header("Sec-Fetch-Site", "same-site")
+        }
         val cookie = cookieProvider()
         if (cookie.isNotBlank()) {
             builder.header("Cookie", cookie)
         }
         return builder.build()
+    }
+
+    fun invalidateSessionWarmup() {
+        warmedUp = false
+        cachedImgKey = ""
+        cachedSubKey = ""
+        cachedWbiTimeMs = 0L
+        preferWbiSubReplies = false
+    }
+
+    /**
+     * Clears device fingerprint cookies (keeping login SESSDATA intact), resets WBI cache,
+     * and fetches a fresh buvid3/buvid4/b_nut session pair from Bilibili.
+     */
+    suspend fun resetDeviceFingerprint(): Boolean = withContext(Dispatchers.IO) {
+        onClearDeviceFingerprint?.invoke()
+        invalidateSessionWarmup()
+        ensureSessionWarmup(forceRefresh = true)
+    }
+
+    private fun build412Message(url: String, afterRefresh: Boolean = false): String {
+        val endpoint = endpointLabel(url)
+        return if (afterRefresh) {
+            "触发 B 站风控校验 (412，接口：$endpoint)：已刷新设备指纹仍被拦截，通常是当前出口 IP 临时受限，请切换流量/Wi-Fi 或关闭代理并稍候再试"
+        } else {
+            "触发 B 站风控校验 (412，接口：$endpoint)：通常是当前出口 IP 或设备指纹临时受限，请切换网络或重置设备指纹后重试"
+        }
+    }
+
+    private fun endpointLabel(url: String): String {
+        val rawPath = url.substringAfter("://", url).substringAfter("/", "").substringBefore("?")
+        val path = if (rawPath.startsWith("/")) rawPath else "/$rawPath"
+        return when {
+            path.contains("/x/web-interface/wbi/view") -> "视频信息"
+            path.contains("/x/player/wbi/playurl") -> "播放地址"
+            path.contains("/x/web-interface/wbi/search") -> "搜索"
+            path.contains("/x/v2/reply/wbi/main") -> "主评论区"
+            path.contains("/x/v2/reply/reply") -> "楼中楼回复"
+            path.contains("/x/web-interface/nav") -> "账号与WBI密钥"
+            path.contains("/x/frontend/finger/spi") -> "设备指纹"
+            rawPath.isNotBlank() -> path
+            else -> "未知接口"
+        }
     }
 
     private fun saveSetCookies(headers: List<String>): Map<String, String> {
@@ -119,30 +188,82 @@ class BiliApiClient(
         return captured
     }
 
-    suspend fun ensureSessionWarmup() = withContext(Dispatchers.IO) {
-        val currentCookies = cookieProvider()
-        if (warmedUp || (currentCookies.contains("buvid3=") && currentCookies.contains("buvid4="))) {
-            warmedUp = true
-            return@withContext
-        }
-        runCatching {
-            val req = buildRequest("$webBaseUrl/")
-            httpClient.newCall(req).execute().use { resp ->
-                saveSetCookies(resp.headers("Set-Cookie"))
+    suspend fun ensureSessionWarmup(forceRefresh: Boolean = false): Boolean = withContext(Dispatchers.IO) {
+        warmupMutex.withLock {
+            val currentCookies = cookieProvider()
+            if (!forceRefresh && (warmedUp || (currentCookies.contains("buvid3=") && currentCookies.contains("buvid4=")))) {
+                warmedUp = true
+                return@withLock true
             }
+            var gotFreshFingerprint = false
+            runCatching {
+                val req = buildRequest("$webBaseUrl/", isDocument = true)
+                apiHttpClient.newCall(req).execute().use { resp ->
+                    val captured = saveSetCookies(resp.headers("Set-Cookie"))
+                    if (captured.containsKey("buvid3") || captured.containsKey("buvid4")) {
+                        gotFreshFingerprint = true
+                    }
+                }
+            }
+            runCatching {
+                val spi = executeJsonOnce("$apiBaseUrl/x/frontend/finger/spi", REFERER, captureCookies = true)
+                val data = spi.obj("data")
+                val b3 = data.str("b_3")
+                val b4 = data.str("b_4")
+                if (b3.isNotBlank()) {
+                    cookieUpdater("buvid3", b3)
+                    gotFreshFingerprint = true
+                }
+                if (b4.isNotBlank()) {
+                    cookieUpdater("buvid4", b4)
+                    gotFreshFingerprint = true
+                }
+            }
+            if (!cookieProvider().contains("b_nut=")) {
+                cookieUpdater("b_nut", (System.currentTimeMillis() / 1000L).toString())
+            }
+            warmedUp = true
+            gotFreshFingerprint
         }
-        runCatching {
-            val spi = executeJson("$apiBaseUrl/x/frontend/finger/spi")
-            val data = spi.obj("data")
-            val b3 = data.str("b_3")
-            val b4 = data.str("b_4")
-            if (b3.isNotBlank()) cookieUpdater("buvid3", b3)
-            if (b4.isNotBlank()) cookieUpdater("buvid4", b4)
-        }
-        warmedUp = true
     }
 
     private suspend fun executeJson(
+        url: String,
+        referer: String = REFERER,
+        captureCookies: Boolean = false,
+        allowFingerprintRetry: Boolean = true
+    ): JsonObject {
+        return try {
+            executeJsonOnce(url, referer, captureCookies)
+        } catch (e: BiliApiException) {
+            if (e.code != 412 || !allowFingerprintRetry || onClearDeviceFingerprint == null) {
+                throw e
+            }
+            val shouldRefresh = warmupMutex.withLock {
+                val now = System.currentTimeMillis()
+                if (now - lastAutoFpRefreshMs >= autoFpRefreshCooldownMs) {
+                    lastAutoFpRefreshMs = now
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!shouldRefresh) {
+                throw BiliApiException(412, build412Message(url, afterRefresh = true))
+            }
+            resetDeviceFingerprint()
+            try {
+                executeJsonOnce(url, referer, captureCookies)
+            } catch (retryEx: BiliApiException) {
+                if (retryEx.code == 412) {
+                    throw BiliApiException(412, build412Message(url, afterRefresh = true))
+                }
+                throw retryEx
+            }
+        }
+    }
+
+    private suspend fun executeJsonOnce(
         url: String,
         referer: String = REFERER,
         captureCookies: Boolean = false
@@ -163,7 +284,7 @@ class BiliApiClient(
                                 saveSetCookies(resp.headers("Set-Cookie"))
                             }
                             if (resp.code == 412) {
-                                throw BiliApiException(412, "触发 B 站风控校验 (412)，请稍候重试或登录后再试")
+                                throw BiliApiException(412, build412Message(url, afterRefresh = false))
                             }
                             if (resp.code == 429) {
                                 throw BiliApiException(429, "请求过于频繁 (429)，正在自动限速重试")

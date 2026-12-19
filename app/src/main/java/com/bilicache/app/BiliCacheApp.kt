@@ -55,7 +55,8 @@ class AppContainer(application: Application) {
     val apiClient = BiliApiClient(
         httpClient = httpClient,
         cookieProvider = { cookieStore.getCookieHeader() },
-        cookieUpdater = { k, v -> cookieStore.put(k, v) }
+        cookieUpdater = { k, v -> cookieStore.put(k, v) },
+        onClearDeviceFingerprint = { cookieStore.clearDeviceFingerprintCookies() }
     )
 
     val mediaCacheManager = MediaCacheManager(

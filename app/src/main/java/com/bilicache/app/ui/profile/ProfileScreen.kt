@@ -262,9 +262,11 @@ fun ProfileScreen(container: AppContainer) {
                         OutlinedButton(
                             onClick = {
                                 container.cookieStore.clearLoginCookies()
+                                container.cookieStore.clearDeviceFingerprintCookies()
+                                container.apiClient.invalidateSessionWarmup()
                                 CookieManager.getInstance().removeAllCookies(null)
                                 userInfo = BiliUserInfo(isLogin = false)
-                                Toast.makeText(context, "已退出登录", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "已退出登录并清空旧设备指纹", Toast.LENGTH_SHORT).show()
                             },
                             shape = RoundedCornerShape(20.dp),
                             modifier = Modifier.weight(1f)
@@ -274,6 +276,22 @@ fun ProfileScreen(container: AppContainer) {
                             Text("退出登录", color = Color.Red, fontSize = 12.sp)
                         }
                     }
+                }
+                Spacer(Modifier.height(6.dp))
+                TextButton(
+                    onClick = {
+                        scope.launch {
+                            val ok = runCatching { container.apiClient.resetDeviceFingerprint() }.getOrDefault(false)
+                            Toast.makeText(
+                                context,
+                                if (ok) "已重置设备指纹（保留登录态与离线数据）" else "指纹重置完成，但未获取到新指纹，请切换网络后再试",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    },
+                    modifier = Modifier.align(Alignment.CenterHorizontally)
+                ) {
+                    Text("遇到 412 风控？点击重置设备指纹（不影响登录与离线内容）", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         }
@@ -602,6 +620,7 @@ fun ProfileScreen(container: AppContainer) {
         WebLoginDialog(
             onLoginCaptured = { cookies ->
                 container.cookieStore.putAll(cookies)
+                container.apiClient.invalidateSessionWarmup()
                 showWebLogin = false
                 Toast.makeText(context, "登录成功！", Toast.LENGTH_SHORT).show()
                 refreshUserAndStorage()
@@ -614,6 +633,7 @@ fun ProfileScreen(container: AppContainer) {
         QrLoginDialog(
             container = container,
             onSuccess = {
+                container.apiClient.invalidateSessionWarmup()
                 showQrLogin = false
                 Toast.makeText(context, "扫码登录成功！", Toast.LENGTH_SHORT).show()
                 refreshUserAndStorage()
@@ -628,6 +648,7 @@ fun ProfileScreen(container: AppContainer) {
                 val ok = container.cookieStore.importRawCookieString(raw)
                 showCookieDialog = false
                 if (ok) {
+                    container.apiClient.invalidateSessionWarmup()
                     Toast.makeText(context, "Cookie 导入成功！", Toast.LENGTH_SHORT).show()
                     refreshUserAndStorage()
                 } else {
@@ -700,7 +721,8 @@ private fun WebLoginDialog(
                                 if (captured) return
                                 val c1 = cm.getCookie("https://www.bilibili.com").orEmpty()
                                 val c2 = cm.getCookie("https://m.bilibili.com").orEmpty()
-                                val merged = BiliCookieStore.parseCookieString("$c1; $c2")
+                                val c3 = cm.getCookie("https://api.bilibili.com").orEmpty()
+                                val merged = BiliCookieStore.parseCookieString("$c1; $c2; $c3")
                                 if (!merged["SESSDATA"].isNullOrBlank()) {
                                     captured = true
                                     onLoginCaptured(merged)
