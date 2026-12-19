@@ -32,19 +32,18 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.MovieCreation
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.ScreenRotation
-import androidx.compose.material.icons.filled.Subtitles
-import androidx.compose.material.icons.filled.SubtitlesOff
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.ThumbUp
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -94,11 +93,6 @@ enum class PlayerViewMode {
     LANDSCAPE_FULL
 }
 
-enum class VideoScaleMode {
-    FIT,
-    FILL
-}
-
 internal object PortraitModeHelper {
 
     fun isPortraitAspect(width: Int, height: Int): Boolean {
@@ -115,6 +109,16 @@ internal object PortraitModeHelper {
         } else {
             PlayerViewMode.STANDARD
         }
+    }
+
+    /**
+     * Avoid restoring a playback position saved right at the end of the video,
+     * which otherwise jumps straight to STATE_ENDED / instant loop on reopen.
+     */
+    fun shouldRestoreSavedPosition(savedPosMs: Long, durationSec: Int): Boolean {
+        if (savedPosMs <= 3000L) return false
+        val knownDurMs = durationSec.toLong() * 1000L
+        return knownDurMs <= 0L || savedPosMs < knownDurMs - 3000L
     }
 
     fun resolveNeighborBvid(
@@ -165,6 +169,7 @@ fun PortraitGestureLayer(
     clock: PlaybackClockState,
     hasPrevVideo: Boolean,
     hasNextVideo: Boolean,
+    isTransforming: Boolean,
     onSingleTap: () -> Unit,
     onTogglePlay: () -> Unit,
     onSeekTo: (Long) -> Unit,
@@ -186,6 +191,7 @@ fun PortraitGestureLayer(
     val latestOnHudUpdate by rememberUpdatedState(onHudUpdate)
     val latestHasPrev by rememberUpdatedState(hasPrevVideo)
     val latestHasNext by rememberUpdatedState(hasNextVideo)
+    val latestIsTransforming by rememberUpdatedState(isTransforming)
 
     // 0=none, 1=seek, 2=brightness, 3=volume, 4=swipe video
     var dragMode by remember { mutableIntStateOf(0) }
@@ -251,7 +257,11 @@ fun PortraitGestureLayer(
                         startVolume = curVol.toFloat() / maxVol.toFloat()
                     },
                     onDrag = { change, dragAmount ->
-                        if (longPressBoosted) return@detectDragGestures
+                        if (longPressBoosted || latestIsTransforming) {
+                            dragMode = 0
+                            verticalDragSum = 0f
+                            return@detectDragGestures
+                        }
                         val w = size.width.toFloat().coerceAtLeast(1f)
                         val h = size.height.toFloat().coerceAtLeast(1f)
                         if (dragMode == 0) {
@@ -307,24 +317,26 @@ fun PortraitGestureLayer(
                         }
                     },
                     onDragEnd = {
-                        when (dragMode) {
-                            1 -> latestOnSeekTo(seekTargetMs)
-                            4 -> {
-                                if (verticalDragSum <= -swipeThresholdPx && latestHasNext) {
-                                    latestOnSwitchNeighbor(+1)
-                                } else if (verticalDragSum >= swipeThresholdPx && latestHasPrev) {
-                                    latestOnSwitchNeighbor(-1)
+                        if (!latestIsTransforming) {
+                            when (dragMode) {
+                                1 -> latestOnSeekTo(seekTargetMs)
+                                4 -> {
+                                    if (verticalDragSum <= -swipeThresholdPx && latestHasNext) {
+                                        latestOnSwitchNeighbor(+1)
+                                    } else if (verticalDragSum >= swipeThresholdPx && latestHasPrev) {
+                                        latestOnSwitchNeighbor(-1)
+                                    }
                                 }
                             }
                         }
                         dragMode = 0
                         verticalDragSum = 0f
-                        latestOnHudUpdate(null)
+                        if (!latestIsTransforming) latestOnHudUpdate(null)
                     },
                     onDragCancel = {
                         dragMode = 0
                         verticalDragSum = 0f
-                        latestOnHudUpdate(null)
+                        if (!latestIsTransforming) latestOnHudUpdate(null)
                     }
                 )
             }
@@ -333,8 +345,8 @@ fun PortraitGestureLayer(
 
 /**
  * Bilibili Story-style vertical fullscreen HUD with upgrades:
- * - Clean translucent top bar (Exit to standard mode, index pill, Danmaku, Speed, Fit/Fill, Landscape switch)
- * - Ergonomic right-side action rail (UP avatar, likes, open non-occluding comment drawer, danmaku, export MP4, landscape)
+ * - Clean translucent top bar (Exit to standard mode, index pill, Danmaku toggle & settings, Speed/Auto-replay, Landscape switch)
+ * - Ergonomic right-side action rail (UP avatar, likes, open non-occluding comment drawer, export MP4, landscape)
  * - Bottom-left expandable title & UP info with crisp drop shadow
  * - Permanent razor-thin bottom interactive progress bar that expands with timestamp preview while scrubbing
  */
@@ -350,12 +362,12 @@ fun PortraitPlayerOverlay(
     controlsVisible: Boolean,
     clock: PlaybackClockState,
     playbackSpeed: Float,
-    scaleMode: VideoScaleMode,
+    autoReplay: Boolean,
     showDanmaku: Boolean,
     hasDanmaku: Boolean,
     onExitToStandard: () -> Unit,
     onSwitchToLandscape: () -> Unit,
-    onToggleScaleMode: () -> Unit,
+    onToggleAutoReplay: () -> Unit,
     onTogglePlay: () -> Unit,
     onSeek: (Long) -> Unit,
     onToggleDanmaku: () -> Unit,
@@ -462,39 +474,56 @@ fun PortraitPlayerOverlay(
 
                     Spacer(Modifier.weight(1f))
 
-                    // Fit / Fill toggle pill
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color.Black.copy(alpha = 0.35f))
-                            .clickable { onToggleScaleMode() }
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(Icons.Default.AspectRatio, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
-                        Spacer(Modifier.width(3.dp))
-                        Text(
-                            text = if (scaleMode == VideoScaleMode.FILL) "铺满" else "适应",
-                            color = Color.White,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium
-                        )
+                    // Danmaku toggle & settings moved to top bar for clean unobstructed right rail
+                    if (hasDanmaku) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (showDanmaku) BiliPink.copy(alpha = 0.85f) else Color.Black.copy(alpha = 0.35f))
+                                .clickable { onToggleDanmaku() }
+                                .padding(horizontal = 7.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = if (showDanmaku) "弹 开" else "弹 关",
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                        Spacer(Modifier.width(5.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color.Black.copy(alpha = 0.35f))
+                                .clickable { onOpenDanmakuSettings() }
+                                .padding(horizontal = 6.dp, vertical = 4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Tune,
+                                contentDescription = "弹幕设置",
+                                tint = Color.White,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                        Spacer(Modifier.width(5.dp))
                     }
 
-                    Spacer(Modifier.width(6.dp))
-
-                    // Speed dropdown
+                    // Speed + Auto-replay dropdown
                     Box {
                         Text(
                             text = if (playbackSpeed == 1.0f) "倍速" else "${playbackSpeed}x",
                             color = if (playbackSpeed != 1.0f) BiliPink else Color.White,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(Color.Black.copy(alpha = 0.35f))
                                 .clickable { speedMenuExpanded = true }
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                .padding(horizontal = 7.dp, vertical = 4.dp)
                         )
                         DropdownMenu(
                             expanded = speedMenuExpanded,
@@ -515,10 +544,32 @@ fun PortraitPlayerOverlay(
                                     }
                                 )
                             }
+                            HorizontalDivider(thickness = 0.5.dp)
+                            DropdownMenuItem(
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.RepeatOne,
+                                        contentDescription = null,
+                                        tint = if (autoReplay) BiliPink else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                },
+                                text = {
+                                    Text(
+                                        text = if (autoReplay) "自动重播：开" else "自动重播：关",
+                                        color = if (autoReplay) BiliPink else MaterialTheme.colorScheme.onSurface,
+                                        fontWeight = if (autoReplay) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                },
+                                onClick = {
+                                    onToggleAutoReplay()
+                                    speedMenuExpanded = false
+                                }
+                            )
                         }
                     }
 
-                    Spacer(Modifier.width(6.dp))
+                    Spacer(Modifier.width(5.dp))
 
                     // Landscape switch pill
                     Text(
@@ -526,11 +577,13 @@ fun PortraitPlayerOverlay(
                         color = Color.White,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false,
                         modifier = Modifier
                             .clip(RoundedCornerShape(12.dp))
                             .background(Color.Black.copy(alpha = 0.35f))
                             .clickable { onSwitchToLandscape() }
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                            .padding(horizontal = 7.dp, vertical = 4.dp)
                     )
                 }
 
@@ -539,7 +592,7 @@ fun PortraitPlayerOverlay(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .navigationBarsPadding()
-                        .padding(start = 14.dp, end = 86.dp, bottom = 36.dp)
+                        .padding(start = 14.dp, end = 86.dp, bottom = 42.dp)
                         .clickable { titleExpanded = !titleExpanded },
                     verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
@@ -595,8 +648,8 @@ fun PortraitPlayerOverlay(
                         )
                     }
                     val hintParts = buildList {
-                        add("离线已缓存 $totalCachedComments 评")
-                        add("长按2x快进")
+                        add("离线$totalCachedComments 评")
+                        add("双指缩放/旋转")
                         if (!queueLabel.isNullOrBlank()) add("上下滑切视频")
                     }
                     Text(
@@ -616,7 +669,7 @@ fun PortraitPlayerOverlay(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .navigationBarsPadding()
-                        .padding(end = 10.dp, bottom = 36.dp),
+                        .padding(end = 10.dp, bottom = 42.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
@@ -660,20 +713,6 @@ fun PortraitPlayerOverlay(
                         onClick = onOpenComments
                     )
 
-                    if (hasDanmaku) {
-                        RailActionButton(
-                            icon = if (showDanmaku) Icons.Default.Subtitles else Icons.Default.SubtitlesOff,
-                            label = if (showDanmaku) "弹幕开" else "弹幕关",
-                            tint = if (showDanmaku) BiliPink else Color.White,
-                            onClick = onToggleDanmaku
-                        )
-                        RailActionButton(
-                            icon = Icons.Default.Tune,
-                            label = "弹幕设",
-                            onClick = onOpenDanmakuSettings
-                        )
-                    }
-
                     RailActionButton(
                         icon = Icons.Default.MovieCreation,
                         label = "导MP4",
@@ -689,52 +728,13 @@ fun PortraitPlayerOverlay(
             }
         }
 
-        // Center Play / Pause / Replay circle:
-        // Always visible when paused or ended so user can tap immediately to play/replay!
-        AnimatedVisibility(
-            visible = !isPlaying,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier.align(Alignment.Center)
-        ) {
-            IconButton(
-                onClick = onTogglePlay,
-                modifier = Modifier
-                    .size(64.dp)
-                    .clip(CircleShape)
-                    .background(Color.Black.copy(alpha = 0.50f))
-            ) {
-                Icon(
-                    imageVector = Icons.Default.PlayArrow,
-                    contentDescription = "播放 / 重播",
-                    tint = Color.White,
-                    modifier = Modifier.size(40.dp)
-                )
-            }
-        }
-
-        // Subtle pause tap target in center when HUD is visible and playing
-        if (controlsVisible && isPlaying) {
-            IconButton(
-                onClick = onTogglePlay,
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .size(56.dp)
-                    .clip(CircleShape)
-                    .background(Color.Black.copy(alpha = 0.34f))
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Pause,
-                    contentDescription = "暂停",
-                    tint = Color.White.copy(alpha = 0.92f),
-                    modifier = Modifier.size(32.dp)
-                )
-            }
-        }
-
-        // Always-visible razor-thin interactive bottom progress bar (isolated clock reader -> ZERO parent recompositions!)
+        // Center play/pause icons intentionally removed so portrait video view stays completely unobstructed.
+        // Users can double-tap the center to play/pause, or tap the subtle bottom-left toggle beside the seek bar.
         PortraitThinSeekBar(
             clock = clock,
+            isPlaying = isPlaying,
+            showPlayToggle = controlsVisible || !isPlaying,
+            onTogglePlay = onTogglePlay,
             onSeek = onSeek,
             modifier = Modifier
                 .fillMaxWidth()
@@ -781,6 +781,9 @@ private fun RailActionButton(
 @Composable
 private fun PortraitThinSeekBar(
     clock: PlaybackClockState,
+    isPlaying: Boolean,
+    showPlayToggle: Boolean,
+    onTogglePlay: () -> Unit,
     onSeek: (Long) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -814,68 +817,87 @@ private fun PortraitThinSeekBar(
             }
         }
 
-        Box(
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(28.dp)
-                .padding(horizontal = 10.dp)
-                .onSizeChanged { barWidthPx = it.width.coerceAtLeast(1) }
-                .pointerInput(durMs) {
-                    detectTapGestures { offset ->
-                        val frac = (offset.x / barWidthPx.toFloat()).coerceIn(0f, 1f)
-                        onSeek((frac * durMs).toLong())
-                    }
-                }
-                .pointerInput(durMs) {
-                    detectHorizontalDragGestures(
-                        onDragStart = { offset ->
-                            isDragging = true
-                            dragFraction = (offset.x / barWidthPx.toFloat()).coerceIn(0f, 1f)
-                        },
-                        onHorizontalDrag = { change, _ ->
-                            change.consume()
-                            dragFraction = (change.position.x / barWidthPx.toFloat()).coerceIn(0f, 1f)
-                        },
-                        onDragEnd = {
-                            onSeek((dragFraction * durMs).toLong())
-                            isDragging = false
-                        },
-                        onDragCancel = {
-                            isDragging = false
-                        }
-                    )
-                },
-            contentAlignment = Alignment.BottomStart
+                .padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
+            if (showPlayToggle) {
+                IconButton(
+                    onClick = onTogglePlay,
+                    modifier = Modifier.size(28.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        contentDescription = if (isPlaying) "暂停" else "播放 / 重播",
+                        tint = if (isPlaying) Color.White.copy(alpha = 0.92f) else BiliPink,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Spacer(Modifier.width(4.dp))
+            }
+
             Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 8.dp)
-                    .height(trackHeight)
-                    .clip(RoundedCornerShape(3.dp))
-                    .background(Color.White.copy(alpha = if (isDragging) 0.35f else 0.24f))
+                    .weight(1f)
+                    .height(28.dp)
+                    .onSizeChanged { barWidthPx = it.width.coerceAtLeast(1) }
+                    .pointerInput(durMs) {
+                        detectTapGestures { offset ->
+                            val frac = (offset.x / barWidthPx.toFloat()).coerceIn(0f, 1f)
+                            onSeek((frac * durMs).toLong())
+                        }
+                    }
+                    .pointerInput(durMs) {
+                        detectHorizontalDragGestures(
+                            onDragStart = { offset ->
+                                isDragging = true
+                                dragFraction = (offset.x / barWidthPx.toFloat()).coerceIn(0f, 1f)
+                            },
+                            onHorizontalDrag = { change, _ ->
+                                change.consume()
+                                dragFraction = (change.position.x / barWidthPx.toFloat()).coerceIn(0f, 1f)
+                            },
+                            onDragEnd = {
+                                onSeek((dragFraction * durMs).toLong())
+                                isDragging = false
+                            },
+                            onDragCancel = {
+                                isDragging = false
+                            }
+                        )
+                    },
+                contentAlignment = Alignment.CenterStart
             ) {
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth(displayFraction)
-                        .fillMaxHeight()
-                        .background(if (isDragging) Color.White else BiliPink)
-                )
-            }
-            if (isDragging) {
-                val thumbSizePx = with(LocalDensity.current) { 14.dp.toPx() }
-                val thumbOffsetX = ((barWidthPx * displayFraction) - thumbSizePx * 0.5f)
-                    .roundToInt()
-                    .coerceIn(0, (barWidthPx - thumbSizePx.roundToInt()).coerceAtLeast(0))
-                Box(
-                    modifier = Modifier
-                        .padding(bottom = 4.dp)
-                        .offset { IntOffset(thumbOffsetX, 0) }
-                        .size(14.dp)
-                        .clip(CircleShape)
-                        .background(Color.White)
-                        .border(2.dp, BiliPink, CircleShape)
-                )
+                        .fillMaxWidth()
+                        .height(trackHeight)
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(Color.White.copy(alpha = if (isDragging) 0.35f else 0.24f))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(displayFraction)
+                            .fillMaxHeight()
+                            .background(if (isDragging) Color.White else BiliPink)
+                    )
+                }
+                if (isDragging) {
+                    val thumbSizePx = with(LocalDensity.current) { 14.dp.toPx() }
+                    val thumbOffsetX = ((barWidthPx * displayFraction) - thumbSizePx * 0.5f)
+                        .roundToInt()
+                        .coerceIn(0, (barWidthPx - thumbSizePx.roundToInt()).coerceAtLeast(0))
+                    Box(
+                        modifier = Modifier
+                            .offset { IntOffset(thumbOffsetX, 0) }
+                            .size(14.dp)
+                            .clip(CircleShape)
+                            .background(Color.White)
+                            .border(2.dp, BiliPink, CircleShape)
+                    )
+                }
             }
         }
     }

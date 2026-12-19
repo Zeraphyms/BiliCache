@@ -320,6 +320,9 @@ fun ProfileScreen(container: AppContainer) {
                 SettingSwitch("竖屏视频自动进入竖屏播放模式", settings.autoVerticalModeForPortrait) { v ->
                     container.settingsStore.update { it.copy(autoVerticalModeForPortrait = v) }
                 }
+                SettingSwitch("视频播完自动重播（洗脑循环）", settings.autoReplay) { v ->
+                    container.settingsStore.update { it.copy(autoReplay = v) }
+                }
                 OutlinedButton(
                     onClick = { showDanmakuSettingsDialog = true },
                     shape = RoundedCornerShape(20.dp),

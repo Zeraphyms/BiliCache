@@ -105,6 +105,7 @@ data class AppSettings(
     val safeThrottle: Boolean = true,
     val showDanmakuByDefault: Boolean = true,
     val autoVerticalModeForPortrait: Boolean = true,
+    val autoReplay: Boolean = true,
     val danmakuConfig: DanmakuConfig = DanmakuConfig()
 )
 
@@ -148,6 +149,7 @@ class SettingsStore(context: Context) {
             safeThrottle = prefs.getBoolean("safeThrottle", true),
             showDanmakuByDefault = prefs.getBoolean("showDanmakuByDefault", true),
             autoVerticalModeForPortrait = prefs.getBoolean("autoVerticalModeForPortrait", true),
+            autoReplay = prefs.getBoolean("autoReplay", true),
             danmakuConfig = dmConfig
         )
     }
@@ -169,6 +171,7 @@ class SettingsStore(context: Context) {
             .putBoolean("safeThrottle", next.safeThrottle)
             .putBoolean("showDanmakuByDefault", next.showDanmakuByDefault)
             .putBoolean("autoVerticalModeForPortrait", next.autoVerticalModeForPortrait)
+            .putBoolean("autoReplay", next.autoReplay)
             .putInt("dm_areaPercent", dm.areaPercent)
             .putInt("dm_portraitAreaPercent", dm.portraitAreaPercent)
             .putInt("dm_topMarginPercent", dm.topMarginPercent)

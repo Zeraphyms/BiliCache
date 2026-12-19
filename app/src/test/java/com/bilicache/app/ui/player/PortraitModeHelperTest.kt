@@ -61,4 +61,14 @@ class PortraitModeHelperTest {
             PortraitModeHelper.formatSeekDeltaHud(targetMs = 320_000L, startMs = 300_000L, durationMs = 300_000L)
         )
     }
+
+    @Test
+    fun `shouldRestoreSavedPosition ignores positions near start or within last 3 seconds`() {
+        assertFalse(PortraitModeHelper.shouldRestoreSavedPosition(savedPosMs = 2_000L, durationSec = 60))
+        assertTrue(PortraitModeHelper.shouldRestoreSavedPosition(savedPosMs = 15_000L, durationSec = 60))
+        assertFalse(PortraitModeHelper.shouldRestoreSavedPosition(savedPosMs = 58_000L, durationSec = 60))
+        assertFalse(PortraitModeHelper.shouldRestoreSavedPosition(savedPosMs = 60_000L, durationSec = 60))
+        // When metadata duration is unknown (0), still restore valid mid-video offsets
+        assertTrue(PortraitModeHelper.shouldRestoreSavedPosition(savedPosMs = 12_000L, durationSec = 0))
+    }
 }
