@@ -26,11 +26,13 @@ jobs:
       - name: Run unit tests
         run: ./gradlew testDebugUnitTest --no-daemon
 
-      - name: Build Release APK
-        run: ./gradlew assembleRelease --no-daemon
+      # Release signing uses the private keystore kept on the maintainer's machine.
+      # CI validates the debug build; the signed release APK is built and uploaded locally.
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug --no-daemon
 
-      - name: Upload Release APK artifact
+      - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: BiliCache-release-apk
-          path: app/build/outputs/apk/release/app-release.apk
+          name: BiliCache-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk

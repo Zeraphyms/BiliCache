@@ -1248,6 +1248,16 @@ private fun VideoIntroTab(
                     Spacer(Modifier.width(6.dp))
                     Text("导出此视频及评论区离线包 (.bilicache)", color = BiliPink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                 }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = { backupController.exportMp4(video.bvid, video.title) },
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.IosShare, contentDescription = null, tint = BiliPink, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("导出兼容 MP4（H.264 / AAC）", color = BiliPink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                }
             }
         }
     }

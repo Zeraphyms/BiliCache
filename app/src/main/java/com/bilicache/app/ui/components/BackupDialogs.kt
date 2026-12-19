@@ -43,10 +43,12 @@ import java.util.Locale
 class BackupTransferController(
     private val launchExportAll: () -> Unit,
     private val launchExportSingle: (bvid: String, title: String) -> Unit,
+    private val launchExportMp4: (bvid: String, title: String) -> Unit,
     private val launchImport: () -> Unit
 ) {
     fun exportAll() = launchExportAll()
     fun exportVideo(bvid: String, title: String) = launchExportSingle(bvid, title)
+    fun exportMp4(bvid: String, title: String) = launchExportMp4(bvid, title)
     fun importArchive() = launchImport()
 }
 
@@ -59,6 +61,7 @@ fun rememberBackupTransferController(
     val scope = rememberCoroutineScope()
 
     var pendingExportBvid by remember { mutableStateOf<String?>(null) }
+    var pendingExportMp4 by remember { mutableStateOf<Pair<String, String>?>(null) }
     var activeTitle by remember { mutableStateOf<String?>(null) }
     val progressFlow = remember { MutableStateFlow(BackupProgress("", 0f)) }
     val progressState by progressFlow.collectAsState()
@@ -92,6 +95,35 @@ fun rememberBackupTransferController(
             }.onFailure { e ->
                 activeTitle = null
                 Toast.makeText(context, "导出失败：${e.message ?: "未知错误"}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    val createMp4DocLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("video/mp4")
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val pending = pendingExportMp4 ?: return@rememberLauncherForActivityResult
+        pendingExportMp4 = null
+        scope.launch {
+            activeTitle = "正在导出兼容 MP4（H.264）"
+            progressFlow.value = BackupProgress("准备合成视频与音频...", 0.02f)
+            runCatching {
+                container.mediaExportManager.exportVideoToUri(
+                    bvid = pending.first,
+                    outputUri = uri,
+                    onProgress = { p -> progressFlow.value = p }
+                )
+            }.onSuccess { bytes ->
+                activeTitle = null
+                Toast.makeText(
+                    context,
+                    "MP4 导出成功：${FormatUtils.formatBytes(bytes)}（H.264 / AAC）",
+                    Toast.LENGTH_LONG
+                ).show()
+            }.onFailure { e ->
+                activeTitle = null
+                Toast.makeText(context, "MP4 导出失败：${e.message ?: "设备不支持兼容编码"}", Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -154,7 +186,7 @@ fun rememberBackupTransferController(
         )
     }
 
-    return remember(createDocLauncher, openDocLauncher) {
+    return remember(createDocLauncher, createMp4DocLauncher, openDocLauncher) {
         BackupTransferController(
             launchExportAll = {
                 pendingExportBvid = null
@@ -165,6 +197,11 @@ fun rememberBackupTransferController(
                 pendingExportBvid = bvid
                 val safeTitle = BackupArchiveManager.sanitizeFilename(title)
                 createDocLauncher.launch("BiliCache_${bvid}_$safeTitle.bilicache")
+            },
+            launchExportMp4 = { bvid, title ->
+                pendingExportMp4 = bvid to title
+                val safeTitle = BackupArchiveManager.sanitizeFilename(title)
+                createMp4DocLauncher.launch("BiliCache_${bvid}_${safeTitle}_H264.mp4")
             },
             launchImport = {
                 openDocLauncher.launch(arrayOf("*/*"))

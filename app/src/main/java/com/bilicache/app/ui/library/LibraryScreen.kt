@@ -281,6 +281,7 @@ fun LibraryScreen(
                             Toast.makeText(context, "开始增量更新评论区...", Toast.LENGTH_SHORT).show()
                         },
                         onExport = { backupController.exportVideo(video.bvid, video.title) },
+                        onExportMp4 = { backupController.exportMp4(video.bvid, video.title) },
                         onDelete = { deleteTarget = video }
                     )
                     HorizontalDivider(
@@ -327,6 +328,7 @@ private fun OfflineVideoCard(
     onResume: () -> Unit,
     onUpdateComments: () -> Unit,
     onExport: () -> Unit,
+    onExportMp4: () -> Unit,
     onDelete: () -> Unit
 ) {
     val context = LocalContext.current
@@ -513,6 +515,11 @@ private fun OfflineVideoCard(
                                 leadingIcon = { Icon(Icons.Default.IosShare, null, tint = BiliPink) },
                                 onClick = { menuExpanded = false; onExport() }
                             )
+                             DropdownMenuItem(
+                                 text = { Text("导出兼容 MP4（H.264）") },
+                                 leadingIcon = { Icon(Icons.Default.IosShare, null, tint = BiliPink) },
+                                 onClick = { menuExpanded = false; onExportMp4() }
+                             )
                             DropdownMenuItem(
                                 text = { Text("删除缓存", color = Color.Red) },
                                 leadingIcon = { Icon(Icons.Default.Delete, null, tint = Color.Red) },
