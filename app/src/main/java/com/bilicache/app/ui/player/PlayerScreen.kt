@@ -27,10 +27,15 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentSize
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerState
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,6 +45,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.IosShare
+import androidx.compose.material.icons.filled.MovieCreation
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Pause
@@ -64,9 +70,8 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
+import androidx.compose.material3.TabPosition
 import androidx.compose.material3.TabRow
-import androidx.compose.material3.TabRowDefaults
-import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -95,6 +100,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
@@ -122,9 +128,11 @@ import com.bilicache.app.ui.comments.CommentUiItem
 import com.bilicache.app.ui.comments.CommentUiMapper
 import com.bilicache.app.ui.comments.FullScreenImageViewerDialog
 import com.bilicache.app.ui.comments.SubReplyDetailPanel
+import com.bilicache.app.data.cache.Mp4ExportSource
 import com.bilicache.app.ui.components.BiliTagPill
 import com.bilicache.app.ui.components.buildThumbRequest
 import com.bilicache.app.ui.components.rememberBackupTransferController
+import com.bilicache.app.ui.components.rememberMp4ExportController
 import com.bilicache.app.ui.components.resolveImageModel
 import com.bilicache.app.ui.theme.BiliPink
 import com.bilicache.app.util.DanmakuParser
@@ -302,6 +310,9 @@ fun PlayerScreen(
             override fun onPlaybackStateChanged(playbackState: Int) {
                 clock.durationMs = exoPlayer.duration.coerceAtLeast(1L)
                 clock.posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                if (playbackState == Player.STATE_ENDED) {
+                    controlsVisible = true
+                }
             }
         }
         exoPlayer.addListener(listener)
@@ -367,8 +378,9 @@ fun PlayerScreen(
         }
     }
 
-    // Tabs & overlays state
-    var selectedTab by remember { mutableIntStateOf(0) } // 0 = 简介, 1 = 评论
+    // Tabs & overlays state (HorizontalPager enables Bilibili-style left/right swipe between 简介 & 评论)
+    val tabPagerState = rememberPagerState(initialPage = 0, pageCount = { 2 })
+    val selectedTab = tabPagerState.currentPage
     var selectedRootItem by remember { mutableStateOf<CommentUiItem?>(null) }
     var subReplySortByHot by remember { mutableStateOf(false) }
     var galleryState by remember { mutableStateOf<Pair<List<CommentPicture>, Int>?>(null) }
@@ -571,20 +583,17 @@ fun PlayerScreen(
                             containerColor = Color.Transparent,
                             contentColor = BiliPink,
                             indicator = { tabPositions ->
-                                if (selectedTab < tabPositions.size) {
-                                    TabRowDefaults.SecondaryIndicator(
-                                        modifier = Modifier.tabIndicatorOffset(tabPositions[selectedTab]),
-                                        height = 2.5.dp,
-                                        color = BiliPink
-                                    )
-                                }
+                                PagerSyncedTabIndicator(
+                                    pagerState = tabPagerState,
+                                    tabPositions = tabPositions
+                                )
                             },
                             divider = {},
                             modifier = Modifier.width(210.dp)
                         ) {
                             Tab(
                                 selected = selectedTab == 0,
-                                onClick = { selectedTab = 0 },
+                                onClick = { scope.launch { tabPagerState.animateScrollToPage(0) } },
                                 text = {
                                     Text(
                                         "简介",
@@ -596,7 +605,7 @@ fun PlayerScreen(
                             )
                             Tab(
                                 selected = selectedTab == 1,
-                                onClick = { selectedTab = 1 },
+                                onClick = { scope.launch { tabPagerState.animateScrollToPage(1) } },
                                 text = {
                                     val cNum = if (totalCachedComments > 0) FormatUtils.formatCount(totalCachedComments) else ""
                                     Text(
@@ -619,20 +628,28 @@ fun PlayerScreen(
                     }
                     HorizontalDivider(thickness = 0.6.dp)
 
-                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        when (selectedTab) {
+                    HorizontalPager(
+                        state = tabPagerState,
+                        beyondViewportPageCount = 1,
+                        userScrollEnabled = selectedRootItem == null,
+                        modifier = Modifier.weight(1f).fillMaxWidth()
+                    ) { pageIdx ->
+                        when (pageIdx) {
                             0 -> {
                                 if (videoObj != null) {
                                     VideoIntroTab(
                                         video = videoObj,
                                         pages = pages,
                                         currentCid = currentCid,
+                                        activePage = activePage,
                                         totalCachedComments = totalCachedComments,
                                         isRefreshing = isRefreshingComments,
                                         container = container,
                                         onSelectPage = { page ->
                                             if (page.videoFilePath.isNotBlank() && File(page.videoFilePath).exists()) {
                                                 currentCid = page.cid
+                                                clock.posMs = 0L
+                                                seekRevision++
                                             } else {
                                                 Toast.makeText(context, "该分P尚未缓存", Toast.LENGTH_SHORT).show()
                                             }
@@ -641,7 +658,7 @@ fun PlayerScreen(
                                             container.cacheEngine.incrementalUpdateComments(bvid, settings)
                                             Toast.makeText(context, "开始联网增量更新评论区...", Toast.LENGTH_SHORT).show()
                                         },
-                                        onSwitchToComments = { selectedTab = 1 }
+                                        onSwitchToComments = { scope.launch { tabPagerState.animateScrollToPage(1) } }
                                     )
                                 }
                             }
@@ -1006,10 +1023,44 @@ private fun PlaybackSeekRow(
 }
 
 @Composable
+private fun PagerSyncedTabIndicator(
+    pagerState: PagerState,
+    tabPositions: List<TabPosition>
+) {
+    if (tabPositions.isEmpty()) return
+    val currentIdx = pagerState.currentPage.coerceIn(0, tabPositions.lastIndex)
+    val offsetFraction = pagerState.currentPageOffsetFraction
+    val nextIdx = (currentIdx + if (offsetFraction >= 0f) 1 else -1).coerceIn(0, tabPositions.lastIndex)
+    val frac = abs(offsetFraction).coerceIn(0f, 1f)
+    val curPos = tabPositions[currentIdx]
+    val nxtPos = tabPositions[nextIdx]
+    val indicatorLeft = lerp(curPos.left, nxtPos.left, frac)
+    val indicatorWidth = lerp(curPos.width, nxtPos.width, frac)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .wrapContentSize(Alignment.BottomStart)
+            .offset(x = indicatorLeft)
+            .width(indicatorWidth)
+            .height(2.5.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .width(38.dp)
+                .height(2.5.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(BiliPink)
+        )
+    }
+}
+
+@Composable
 private fun VideoIntroTab(
     video: CachedVideoEntity,
     pages: List<CachedPageEntity>,
     currentCid: Long,
+    activePage: CachedPageEntity?,
     totalCachedComments: Int,
     isRefreshing: Boolean,
     container: AppContainer,
@@ -1020,6 +1071,7 @@ private fun VideoIntroTab(
     val context = LocalContext.current
     var descExpanded by remember { mutableStateOf(false) }
     val backupController = rememberBackupTransferController(container)
+    val mp4ExportController = rememberMp4ExportController(container)
     val ownerFaceReq = remember(video.ownerFaceLocalPath, video.ownerFaceUrl) {
         buildThumbRequest(context, resolveImageModel(video.ownerFaceLocalPath, video.ownerFaceUrl, container.mediaCacheManager), 112)
     }
@@ -1240,13 +1292,52 @@ private fun VideoIntroTab(
                 }
                 Spacer(Modifier.height(8.dp))
                 OutlinedButton(
+                    onClick = {
+                        val vPath = activePage?.videoFilePath?.ifBlank { video.videoFilePath } ?: video.videoFilePath
+                        val aPath = activePage?.audioFilePath?.ifBlank { video.audioFilePath } ?: video.audioFilePath
+                        if (vPath.isBlank() || !File(vPath).exists()) {
+                            Toast.makeText(context, "当前分P尚未缓存完本地视频文件", Toast.LENGTH_SHORT).show()
+                        } else {
+                            val isMulti = pages.size > 1
+                            mp4ExportController.exportSource(
+                                Mp4ExportSource(
+                                    bvid = video.bvid,
+                                    title = video.title,
+                                    page = if (isMulti) activePage?.page else null,
+                                    partTitle = if (isMulti) activePage?.partTitle else null,
+                                    partLabel = if (isMulti && activePage != null) "P${activePage.page} ${activePage.partTitle}" else null,
+                                    videoFilePath = vPath,
+                                    audioFilePath = aPath.takeIf { it.isNotBlank() && File(it).exists() }.orEmpty(),
+                                    durationSec = activePage?.durationSec?.takeIf { it > 0 } ?: video.durationSec
+                                )
+                            )
+                        }
+                    },
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.MovieCreation, contentDescription = null, tint = BiliPink, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (pages.size > 1 && activePage != null) {
+                            "导出当前分P合成 MP4（P${activePage.page}）"
+                        } else {
+                            "导出合成 MP4 视频（可发微信/相册）"
+                        },
+                        color = BiliPink,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                OutlinedButton(
                     onClick = { backupController.exportVideo(video.bvid, video.title) },
                     shape = RoundedCornerShape(20.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(Icons.Default.IosShare, contentDescription = null, tint = BiliPink, modifier = Modifier.size(16.dp))
+                    Icon(Icons.Default.IosShare, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("导出此视频及评论区离线包 (.bilicache)", color = BiliPink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    Text("导出视频及评论区离线包 (.bilicache)", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                 }
             }
         }

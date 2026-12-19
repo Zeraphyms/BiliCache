@@ -14,6 +14,8 @@ val releaseSigningProperties = Properties().apply {
         propertiesFile.inputStream().use { load(it) }
     }
 }
+val hasReleaseSigning = !releaseSigningProperties.getProperty("storeFile").isNullOrBlank() &&
+    rootProject.file(releaseSigningProperties.getProperty("storeFile")).exists()
 
 android {
     namespace = "com.bilicache.app"
@@ -23,8 +25,8 @@ android {
         applicationId = "com.bilicache.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 15
-        versionName = "1.0.14"
+        versionCode = 16
+        versionName = "1.0.15"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -52,7 +54,11 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 

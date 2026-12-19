@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.MovieCreation
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -75,6 +76,7 @@ import com.bilicache.app.data.model.CacheStatus
 import com.bilicache.app.ui.components.BiliTagPill
 import com.bilicache.app.ui.components.buildThumbRequest
 import com.bilicache.app.ui.components.rememberBackupTransferController
+import com.bilicache.app.ui.components.rememberMp4ExportController
 import com.bilicache.app.ui.components.resolveImageModel
 import com.bilicache.app.ui.theme.BiliBlue
 import com.bilicache.app.ui.theme.BiliPink
@@ -98,6 +100,7 @@ fun LibraryScreen(
     var filter by remember { mutableStateOf(LibraryFilter.ALL) }
     var deleteTarget by remember { mutableStateOf<CachedVideoEntity?>(null) }
     val backupController = rememberBackupTransferController(container)
+    val mp4ExportController = rememberMp4ExportController(container)
 
     val filteredVideos = remember(videos, query, filter, activeTasks) {
         val q = query.trim().lowercase()
@@ -280,6 +283,7 @@ fun LibraryScreen(
                             container.cacheEngine.incrementalUpdateComments(video.bvid, settings)
                             Toast.makeText(context, "开始增量更新评论区...", Toast.LENGTH_SHORT).show()
                         },
+                        onExportMp4 = { mp4ExportController.exportVideo(video) },
                         onExport = { backupController.exportVideo(video.bvid, video.title) },
                         onDelete = { deleteTarget = video }
                     )
@@ -326,6 +330,7 @@ private fun OfflineVideoCard(
     onPause: () -> Unit,
     onResume: () -> Unit,
     onUpdateComments: () -> Unit,
+    onExportMp4: () -> Unit,
     onExport: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -509,8 +514,13 @@ private fun OfflineVideoCard(
                                 onClick = { menuExpanded = false; onUpdateComments() }
                             )
                             DropdownMenuItem(
+                                text = { Text("导出合成 MP4 视频") },
+                                leadingIcon = { Icon(Icons.Default.MovieCreation, null, tint = BiliPink) },
+                                onClick = { menuExpanded = false; onExportMp4() }
+                            )
+                            DropdownMenuItem(
                                 text = { Text("导出离线包 (.bilicache)") },
-                                leadingIcon = { Icon(Icons.Default.IosShare, null, tint = BiliPink) },
+                                leadingIcon = { Icon(Icons.Default.IosShare, null) },
                                 onClick = { menuExpanded = false; onExport() }
                             )
                             DropdownMenuItem(

@@ -76,6 +76,8 @@ class AppContainer(application: Application) {
         db = database,
         mediaCache = mediaCacheManager
     )
+
+    val mp4ExportManager = com.bilicache.app.data.cache.Mp4ExportManager(application)
 }
 
 class BiliCacheApp : Application(), ImageLoaderFactory {
