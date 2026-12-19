@@ -487,11 +487,11 @@ fun PlayerScreen(
 
     // Decoupled seek-bar clock polling: runs while controls overlay OR portrait thin seekbar is visible!
     // (DanmakuOverlay runs its own hardware-VSync interpolated clock with ZERO recompositions!)
-    LaunchedEffect(exoPlayer, controlsVisible, isPlaying, isPortraitFull) {
+    LaunchedEffect(exoPlayer, controlsVisible, isPlaying, isPortraitFull, showVerticalComments) {
         clock.posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
         val d0 = exoPlayer.duration
         if (d0 > 0L) clock.durationMs = d0
-        if (!controlsVisible && !isPortraitFull) return@LaunchedEffect
+        if (!controlsVisible && (!isPortraitFull || showVerticalComments)) return@LaunchedEffect
         while (isPlaying || controlsVisible) {
             delay(if (isPortraitFull) 250L else 300L)
             clock.posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
@@ -617,10 +617,27 @@ fun PlayerScreen(
     val totalCachedComments = commentSnapshot.totalCachedCount
     val isRefreshingComments = activeTasks.containsKey(activeBvid)
     val queueLabel = if (playableBvids.size > 1 && curQueueIdx >= 0) "${curQueueIdx + 1}/${playableBvids.size}" else null
-    val portraitVideoWeight by animateFloatAsState(
-        targetValue = if (isPortraitFull && showVerticalComments) 0.38f else 1f,
-        label = "portrait_video_weight"
-    )
+    // Snap weight directly instead of animating per frame so opening/closing comments never
+    // resizes TextureView, re-schedules DanmakuOverlay lanes, or re-measures LazyColumn 30 times!
+    val portraitVideoWeight = if (isPortraitFull && showVerticalComments) 0.38f else 1f
+    val onToggleCommentSort = remember {
+        { sortMode = if (sortMode == CommentSortMode.HOT) CommentSortMode.TIME else CommentSortMode.HOT }
+    }
+    val onOpenSubReplies: (CommentUiItem) -> Unit = remember {
+        { rootItem ->
+            selectedRootItem = rootItem
+            subReplySortByHot = false
+        }
+    }
+    val onOpenImageGallery: (List<CommentPicture>, Int) -> Unit = remember {
+        { pics, idx -> galleryState = pics to idx }
+    }
+    val onIncrementalRefreshComments = remember(activeBvid, settings, context) {
+        {
+            container.cacheEngine.incrementalUpdateComments(activeBvid, settings)
+            Toast.makeText(context, "开始联网增量更新评论区...", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     val triggerExportCurrentPage: () -> Unit = {
         val v = videoObj
@@ -1014,17 +1031,23 @@ fun PlayerScreen(
             }
         }
 
-        // 2a. Non-Occluding Vertical Mode Comment Drawer (bottom 62% while video keeps playing smoothly in top 38%!)
+        // 2a. Non-Occluding Vertical Mode Comment Drawer (bottom 62%, zero rounded-rect clip over LazyColumn!)
+        // Rounding ONLY the static ~48dp header keeps the rounded drawer look while eliminating
+        // expensive GPU offscreen mask passes on every VSync frame during fast comment scrolling.
         if (isPortraitFull && showVerticalComments) {
-            Surface(
+            Box(
                 modifier = Modifier
                     .weight(0.62f)
-                    .fillMaxWidth(),
-                shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
-                color = MaterialTheme.colorScheme.background
+                    .fillMaxWidth()
+                    .background(Color.Black)
             ) {
-                Box(modifier = Modifier.fillMaxSize()) {
-                    Column(modifier = Modifier.fillMaxSize()) {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
+                            .background(MaterialTheme.colorScheme.background)
+                    ) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1062,49 +1085,45 @@ fun PlayerScreen(
                             }
                         }
                         HorizontalDivider(thickness = 0.6.dp)
-                        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                            CommentSectionTab(
-                                snapshot = commentSnapshot,
-                                totalReplyCountRemote = videoObj?.replyCountTotal ?: 0,
-                                sortMode = sortMode,
-                                onToggleSort = {
-                                    sortMode = if (sortMode == CommentSortMode.HOT) CommentSortMode.TIME else CommentSortMode.HOT
-                                },
-                                onTimestampClick = seekToTimestamp,
-                                onOpenSubReplies = { rootItem ->
-                                    selectedRootItem = rootItem
-                                    subReplySortByHot = false
-                                },
-                                onOpenImageGallery = { pics, idx ->
-                                    galleryState = pics to idx
-                                },
-                                onIncrementalRefresh = {
-                                    container.cacheEngine.incrementalUpdateComments(activeBvid, settings)
-                                    Toast.makeText(context, "开始联网增量更新评论区...", Toast.LENGTH_SHORT).show()
-                                }
-                            )
-                        }
                     }
-
-                    // Sub-reply detail panel right inside the vertical comment drawer
-                    androidx.compose.animation.AnimatedVisibility(
-                        visible = selectedRootItem != null,
-                        enter = slideInVertically(initialOffsetY = { it }),
-                        exit = slideOutVertically(targetOffsetY = { it }),
-                        modifier = Modifier.fillMaxSize()
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.background)
+                            .graphicsLayer()
                     ) {
-                        val root = selectedRootItem
-                        if (root != null) {
-                            SubReplyDetailPanel(
-                                rootItem = root,
-                                subReplyItems = activeSubReplyItems,
-                                sortByHot = subReplySortByHot,
-                                onToggleSort = { subReplySortByHot = !subReplySortByHot },
-                                onTimestampClick = seekToTimestamp,
-                                onOpenImageGallery = { pics, idx -> galleryState = pics to idx },
-                                onClose = { selectedRootItem = null }
-                            )
-                        }
+                        CommentSectionTab(
+                            snapshot = commentSnapshot,
+                            totalReplyCountRemote = videoObj?.replyCountTotal ?: 0,
+                            sortMode = sortMode,
+                            onToggleSort = onToggleCommentSort,
+                            onTimestampClick = seekToTimestamp,
+                            onOpenSubReplies = onOpenSubReplies,
+                            onOpenImageGallery = onOpenImageGallery,
+                            onIncrementalRefresh = onIncrementalRefreshComments
+                        )
+                    }
+                }
+
+                // Sub-reply detail panel right inside the vertical comment drawer
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = selectedRootItem != null,
+                    enter = slideInVertically(initialOffsetY = { it }),
+                    exit = slideOutVertically(targetOffsetY = { it }),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    val root = selectedRootItem
+                    if (root != null) {
+                        SubReplyDetailPanel(
+                            rootItem = root,
+                            subReplyItems = activeSubReplyItems,
+                            sortByHot = subReplySortByHot,
+                            onToggleSort = { subReplySortByHot = !subReplySortByHot },
+                            onTimestampClick = seekToTimestamp,
+                            onOpenImageGallery = onOpenImageGallery,
+                            onClose = { selectedRootItem = null }
+                        )
                     }
                 }
             }
@@ -1215,21 +1234,11 @@ fun PlayerScreen(
                                     snapshot = commentSnapshot,
                                     totalReplyCountRemote = videoObj?.replyCountTotal ?: 0,
                                     sortMode = sortMode,
-                                    onToggleSort = {
-                                        sortMode = if (sortMode == CommentSortMode.HOT) CommentSortMode.TIME else CommentSortMode.HOT
-                                    },
+                                    onToggleSort = onToggleCommentSort,
                                     onTimestampClick = seekToTimestamp,
-                                    onOpenSubReplies = { rootItem ->
-                                        selectedRootItem = rootItem
-                                        subReplySortByHot = false
-                                    },
-                                    onOpenImageGallery = { pics, idx ->
-                                        galleryState = pics to idx
-                                    },
-                                    onIncrementalRefresh = {
-                                        container.cacheEngine.incrementalUpdateComments(activeBvid, settings)
-                                        Toast.makeText(context, "开始联网增量更新评论区...", Toast.LENGTH_SHORT).show()
-                                    }
+                                    onOpenSubReplies = onOpenSubReplies,
+                                    onOpenImageGallery = onOpenImageGallery,
+                                    onIncrementalRefresh = onIncrementalRefreshComments
                                 )
                             }
                         }

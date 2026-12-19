@@ -1,8 +1,12 @@
 package com.bilicache.app.ui.comments
 
+import com.bilicache.app.ui.components.thumbRequestCacheKey
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class CommentPictureLayoutTest {
 
@@ -28,5 +32,18 @@ class CommentPictureLayoutTest {
         assertFalse(box.isLongImage)
         assertTrue(box.widthDp in 100f..200f)
         assertTrue(box.heightDp in 100f..210f)
+    }
+
+    @Test
+    fun `thumbRequestCacheKey is deterministic and separates sizes and model types`() {
+        val f = File("/cache/avatar.jpg")
+        val k1 = thumbRequestCacheKey(f, 96, 96)
+        val k2 = thumbRequestCacheKey(f, 96, 96)
+        val kBig = thumbRequestCacheKey(f, 540, 540)
+        val kUrl = thumbRequestCacheKey("https://example.com/avatar.jpg", 96, 96)
+
+        assertEquals(k1, k2)
+        assertNotEquals(k1, kBig)
+        assertNotEquals(k1, kUrl)
     }
 }

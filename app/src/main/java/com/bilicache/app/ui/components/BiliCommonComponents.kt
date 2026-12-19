@@ -1,5 +1,6 @@
 package com.bilicache.app.ui.components
 
+import android.util.LruCache
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -69,9 +70,16 @@ import coil.request.ImageRequest
 import coil.size.Precision
 import java.io.File
 
+private val thumbRequestCache = LruCache<String, ImageRequest>(512)
+
+internal fun thumbRequestCacheKey(model: Any, widthPx: Int, heightPx: Int): String {
+    return "${widthPx}x${heightPx}|${model.javaClass.simpleName}|$model"
+}
+
 /**
- * Builds a downsampled Coil ImageRequest sized to the exact UI slot so LazyColumn scrolling
- * never allocates multi-megabyte full-resolution bitmaps on the heap.
+ * Builds a cached, downsampled Coil ImageRequest sized to the exact UI slot so fast
+ * LazyColumn scrolling reuses immutable ImageRequest objects for repeated avatars/emotes
+ * instead of allocating builders and full-resolution bitmaps on every fling frame.
  */
 fun buildThumbRequest(
     context: Context,
@@ -80,12 +88,21 @@ fun buildThumbRequest(
     heightPx: Int = widthPx
 ): Any? {
     if (model == null) return null
-    return ImageRequest.Builder(context)
+    val key = thumbRequestCacheKey(model, widthPx, heightPx)
+    synchronized(thumbRequestCache) {
+        thumbRequestCache.get(key)?.let { return it }
+    }
+    val appCtx = context.applicationContext ?: context
+    val req = ImageRequest.Builder(appCtx)
         .data(model)
         .size(widthPx, heightPx)
         .precision(Precision.INEXACT)
         .allowRgb565(true)
         .build()
+    synchronized(thumbRequestCache) {
+        thumbRequestCache.put(key, req)
+    }
+    return req
 }
 
 /**

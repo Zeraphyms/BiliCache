@@ -62,6 +62,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -140,10 +141,13 @@ fun CommentSectionTab(
         }
     }
 
+    val dividerColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background),
+            .background(MaterialTheme.colorScheme.background)
+            .graphicsLayer(),
         contentPadding = PaddingValues(bottom = 24.dp)
     ) {
         item(key = "comment_header", contentType = "header") {
@@ -273,16 +277,13 @@ fun CommentSectionTab(
                 key = { it.entity.rpid },
                 contentType = { "comment_card" }
             ) { item ->
+                val openSub = remember(item, onOpenSubReplies) { { onOpenSubReplies(item) } }
                 CommentCard(
                     item = item,
                     onTimestampClick = onTimestampClick,
-                    onOpenSubReplies = { onOpenSubReplies(item) },
-                    onOpenImageGallery = onOpenImageGallery
-                )
-                HorizontalDivider(
-                    thickness = 0.5.dp,
-                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f),
-                    modifier = Modifier.padding(start = 60.dp)
+                    onOpenSubReplies = openSub,
+                    onOpenImageGallery = onOpenImageGallery,
+                    bottomDividerColor = dividerColor
                 )
             }
 
@@ -320,7 +321,8 @@ fun CommentCard(
     onTimestampClick: (Long) -> Unit,
     onOpenSubReplies: () -> Unit,
     onOpenImageGallery: (List<CommentPicture>, Int) -> Unit,
-    isDetailRoot: Boolean = false
+    isDetailRoot: Boolean = false,
+    bottomDividerColor: Color = Color.Unspecified
 ) {
     val context = LocalContext.current
     val comment = item.entity
@@ -331,6 +333,22 @@ fun CommentCard(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(enabled = !isDetailRoot && comment.rootRpid == 0L) { onOpenSubReplies() }
+            .then(
+                if (bottomDividerColor != Color.Unspecified) {
+                    Modifier.drawBehind {
+                        val stroke = 0.5.dp.toPx()
+                        val y = size.height - stroke * 0.5f
+                        drawLine(
+                            color = bottomDividerColor,
+                            start = Offset(60.dp.toPx(), y),
+                            end = Offset(size.width, y),
+                            strokeWidth = stroke
+                        )
+                    }
+                } else {
+                    Modifier
+                }
+            )
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.Top
     ) {
@@ -683,7 +701,9 @@ fun RichCommentText(
             maxLines = if (expanded) Int.MAX_VALUE else maxLinesCollapsed,
             overflow = if (inlineContent.isEmpty()) TextOverflow.Ellipsis else TextOverflow.Clip,
             onTextLayout = { layout ->
-                if (!expanded) hasOverflow = layout.hasVisualOverflow
+                if (!expanded && hasOverflow != layout.hasVisualOverflow) {
+                    hasOverflow = layout.hasVisualOverflow
+                }
             }
         )
 
@@ -857,7 +877,9 @@ fun SubReplyDetailPanel(
             HorizontalDivider(thickness = 0.6.dp)
 
             LazyColumn(
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer(),
                 contentPadding = PaddingValues(bottom = 28.dp)
             ) {
                 item(key = "root_${rootComment.rpid}", contentType = "root") {
