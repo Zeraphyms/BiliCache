@@ -1,0 +1,875 @@
+package com.bilicache.app.ui.player
+
+import android.app.Activity
+import android.content.Context
+import android.media.AudioManager
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AspectRatio
+import androidx.compose.material.icons.filled.FastForward
+import androidx.compose.material.icons.filled.MovieCreation
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.ScreenRotation
+import androidx.compose.material.icons.filled.Subtitles
+import androidx.compose.material.icons.filled.SubtitlesOff
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.ThumbUp
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.media3.exoplayer.ExoPlayer
+import coil.compose.AsyncImage
+import com.bilicache.app.data.db.CachedVideoEntity
+import com.bilicache.app.ui.components.buildThumbRequest
+import com.bilicache.app.ui.theme.BiliPink
+import com.bilicache.app.util.FormatUtils
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+enum class PlayerViewMode {
+    STANDARD,
+    PORTRAIT_FULL,
+    LANDSCAPE_FULL
+}
+
+enum class VideoScaleMode {
+    FIT,
+    FILL
+}
+
+internal object PortraitModeHelper {
+
+    fun isPortraitAspect(width: Int, height: Int): Boolean {
+        return width > 0 && height > 0 && height > width
+    }
+
+    fun initialModeForVideo(
+        width: Int,
+        height: Int,
+        autoVerticalEnabled: Boolean
+    ): PlayerViewMode {
+        return if (autoVerticalEnabled && isPortraitAspect(width, height)) {
+            PlayerViewMode.PORTRAIT_FULL
+        } else {
+            PlayerViewMode.STANDARD
+        }
+    }
+
+    fun resolveNeighborBvid(
+        orderedBvids: List<String>,
+        currentBvid: String,
+        step: Int
+    ): String? {
+        if (orderedBvids.size <= 1 || step == 0) return null
+        val curIdx = orderedBvids.indexOf(currentBvid)
+        if (curIdx < 0) return null
+        val targetIdx = curIdx + step
+        return orderedBvids.getOrNull(targetIdx)
+    }
+
+    fun formatSeekDeltaHud(targetMs: Long, startMs: Long, durationMs: Long): String {
+        val safeDur = durationMs.coerceAtLeast(1L)
+        val clamped = targetMs.coerceIn(0L, safeDur)
+        val deltaSec = ((clamped - startMs) / 1000L).toInt()
+        val deltaLabel = when {
+            deltaSec > 0 -> "  (+${deltaSec}s)"
+            deltaSec < 0 -> "  (${deltaSec}s)"
+            else -> ""
+        }
+        return "${FormatUtils.formatDurationMs(clamped)} / ${FormatUtils.formatDurationMs(safeDur)}$deltaLabel"
+    }
+}
+
+private val crispOverlayShadow = Shadow(
+    color = Color.Black.copy(alpha = 0.78f),
+    offset = Offset(0f, 1.5f),
+    blurRadius = 6f
+)
+
+/**
+ * Enhanced touch gesture layer for portrait fullscreen mode:
+ * - Single tap: toggle Story HUD / clean cinema mode
+ * - Double tap: left -10s, right +10s, center play/pause/replay
+ * - Long press anywhere: temporary 2.0x speed fast-forward (release restores previous speed!)
+ * - Horizontal drag: precision seek with delta readout
+ * - Vertical drag: outer 28% left = brightness, outer 28% right = volume,
+ *   middle 44% swipe up/down = next/previous cached video in offline library!
+ */
+@Composable
+fun PortraitGestureLayer(
+    context: Context,
+    activity: Activity?,
+    exoPlayer: ExoPlayer,
+    clock: PlaybackClockState,
+    hasPrevVideo: Boolean,
+    hasNextVideo: Boolean,
+    onSingleTap: () -> Unit,
+    onTogglePlay: () -> Unit,
+    onSeekTo: (Long) -> Unit,
+    onLongPressSpeedStart: () -> Unit,
+    onLongPressSpeedEnd: () -> Unit,
+    onSwitchNeighbor: (step: Int) -> Unit,
+    onHudUpdate: (String?) -> Unit
+) {
+    val audioManager = remember(context) { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+    val haptic = LocalHapticFeedback.current
+    val swipeThresholdPx = with(LocalDensity.current) { 78.dp.toPx() }
+
+    val latestOnSingleTap by rememberUpdatedState(onSingleTap)
+    val latestOnTogglePlay by rememberUpdatedState(onTogglePlay)
+    val latestOnSeekTo by rememberUpdatedState(onSeekTo)
+    val latestOnSpeedStart by rememberUpdatedState(onLongPressSpeedStart)
+    val latestOnSpeedEnd by rememberUpdatedState(onLongPressSpeedEnd)
+    val latestOnSwitchNeighbor by rememberUpdatedState(onSwitchNeighbor)
+    val latestOnHudUpdate by rememberUpdatedState(onHudUpdate)
+    val latestHasPrev by rememberUpdatedState(hasPrevVideo)
+    val latestHasNext by rememberUpdatedState(hasNextVideo)
+
+    // 0=none, 1=seek, 2=brightness, 3=volume, 4=swipe video
+    var dragMode by remember { mutableIntStateOf(0) }
+    var seekStartMs by remember { mutableLongStateOf(0L) }
+    var seekTargetMs by remember { mutableLongStateOf(0L) }
+    var startBrightness by remember { mutableFloatStateOf(0.5f) }
+    var startVolume by remember { mutableFloatStateOf(0.5f) }
+    var verticalDragSum by remember { mutableFloatStateOf(0f) }
+    var longPressBoosted by remember { mutableStateOf(false) }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onPress = {
+                        try {
+                            tryAwaitRelease()
+                        } finally {
+                            if (longPressBoosted) {
+                                longPressBoosted = false
+                                latestOnSpeedEnd()
+                            }
+                        }
+                    },
+                    onTap = { latestOnSingleTap() },
+                    onLongPress = {
+                        longPressBoosted = true
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        latestOnSpeedStart()
+                    },
+                    onDoubleTap = { offset ->
+                        val w = size.width.toFloat().coerceAtLeast(1f)
+                        val cur = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        val dur = exoPlayer.duration.coerceAtLeast(1L)
+                        when {
+                            offset.x < w * 0.28f -> {
+                                val next = (cur - 10_000L).coerceAtLeast(0L)
+                                latestOnSeekTo(next)
+                                latestOnHudUpdate("快退 10s · ${FormatUtils.formatDurationMs(next)}")
+                            }
+                            offset.x > w * 0.72f -> {
+                                val next = (cur + 10_000L).coerceAtMost(dur)
+                                latestOnSeekTo(next)
+                                latestOnHudUpdate("快进 10s · ${FormatUtils.formatDurationMs(next)}")
+                            }
+                            else -> latestOnTogglePlay()
+                        }
+                    }
+                )
+            }
+            .pointerInput(Unit) {
+                detectDragGestures(
+                    onDragStart = {
+                        dragMode = 0
+                        verticalDragSum = 0f
+                        seekStartMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        seekTargetMs = seekStartMs
+                        val attrs = activity?.window?.attributes
+                        startBrightness = (attrs?.screenBrightness ?: 0.5f).let { if (it < 0f) 0.5f else it }
+                        val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                        val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                        startVolume = curVol.toFloat() / maxVol.toFloat()
+                    },
+                    onDrag = { change, dragAmount ->
+                        if (longPressBoosted) return@detectDragGestures
+                        val w = size.width.toFloat().coerceAtLeast(1f)
+                        val h = size.height.toFloat().coerceAtLeast(1f)
+                        if (dragMode == 0) {
+                            if (abs(dragAmount.x) > abs(dragAmount.y) && abs(dragAmount.x) > 5f) {
+                                dragMode = 1
+                            } else if (abs(dragAmount.y) > 5f) {
+                                val xFrac = change.position.x / w
+                                val canSwipeLibrary = latestHasPrev || latestHasNext
+                                dragMode = when {
+                                    canSwipeLibrary && xFrac in 0.26f..0.74f -> 4
+                                    xFrac < 0.5f -> 2
+                                    else -> 3
+                                }
+                            }
+                        }
+                        when (dragMode) {
+                            1 -> {
+                                val dur = exoPlayer.duration.coerceAtLeast(clock.durationMs).coerceAtLeast(1L)
+                                val deltaMs = ((dragAmount.x / w) * 90_000L).toLong()
+                                seekTargetMs = (seekTargetMs + deltaMs).coerceIn(0L, dur)
+                                latestOnHudUpdate(PortraitModeHelper.formatSeekDeltaHud(seekTargetMs, seekStartMs, dur))
+                            }
+                            2 -> {
+                                startBrightness = (startBrightness - dragAmount.y / h).coerceIn(0.05f, 1f)
+                                activity?.window?.let { win ->
+                                    val lp = win.attributes
+                                    lp.screenBrightness = startBrightness
+                                    win.attributes = lp
+                                }
+                                latestOnHudUpdate("亮度 ${(startBrightness * 100).toInt()}%")
+                            }
+                            3 -> {
+                                startVolume = (startVolume - dragAmount.y / h).coerceIn(0f, 1f)
+                                val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, (startVolume * maxVol).toInt(), 0)
+                                latestOnHudUpdate("音量 ${(startVolume * 100).toInt()}%")
+                            }
+                            4 -> {
+                                verticalDragSum += dragAmount.y
+                                val msg = when {
+                                    verticalDragSum <= -swipeThresholdPx ->
+                                        if (latestHasNext) "↑ 松手切换下一条缓存视频" else "已是最后一条缓存视频"
+                                    verticalDragSum >= swipeThresholdPx ->
+                                        if (latestHasPrev) "↓ 松手切换上一条缓存视频" else "已是第一条缓存视频"
+                                    verticalDragSum < -14f ->
+                                        if (latestHasNext) "↑ 继续上滑切下一条" else null
+                                    verticalDragSum > 14f ->
+                                        if (latestHasPrev) "↓ 继续下滑切上一条" else null
+                                    else -> null
+                                }
+                                latestOnHudUpdate(msg)
+                            }
+                        }
+                    },
+                    onDragEnd = {
+                        when (dragMode) {
+                            1 -> latestOnSeekTo(seekTargetMs)
+                            4 -> {
+                                if (verticalDragSum <= -swipeThresholdPx && latestHasNext) {
+                                    latestOnSwitchNeighbor(+1)
+                                } else if (verticalDragSum >= swipeThresholdPx && latestHasPrev) {
+                                    latestOnSwitchNeighbor(-1)
+                                }
+                            }
+                        }
+                        dragMode = 0
+                        verticalDragSum = 0f
+                        latestOnHudUpdate(null)
+                    },
+                    onDragCancel = {
+                        dragMode = 0
+                        verticalDragSum = 0f
+                        latestOnHudUpdate(null)
+                    }
+                )
+            }
+    )
+}
+
+/**
+ * Bilibili Story-style vertical fullscreen HUD with upgrades:
+ * - Clean translucent top bar (Exit to standard mode, index pill, Danmaku, Speed, Fit/Fill, Landscape switch)
+ * - Ergonomic right-side action rail (UP avatar, likes, open non-occluding comment drawer, danmaku, export MP4, landscape)
+ * - Bottom-left expandable title & UP info with crisp drop shadow
+ * - Permanent razor-thin bottom interactive progress bar that expands with timestamp preview while scrubbing
+ */
+@Composable
+fun PortraitPlayerOverlay(
+    video: CachedVideoEntity?,
+    ownerAvatarModel: Any?,
+    qualityBadge: String,
+    totalCachedComments: Int,
+    queueLabel: String?,
+    isPlaying: Boolean,
+    isLongPress2x: Boolean,
+    controlsVisible: Boolean,
+    clock: PlaybackClockState,
+    playbackSpeed: Float,
+    scaleMode: VideoScaleMode,
+    showDanmaku: Boolean,
+    hasDanmaku: Boolean,
+    onExitToStandard: () -> Unit,
+    onSwitchToLandscape: () -> Unit,
+    onToggleScaleMode: () -> Unit,
+    onTogglePlay: () -> Unit,
+    onSeek: (Long) -> Unit,
+    onToggleDanmaku: () -> Unit,
+    onSelectSpeed: (Float) -> Unit,
+    onOpenComments: () -> Unit,
+    onExportMp4: () -> Unit
+) {
+    val context = LocalContext.current
+    var speedMenuExpanded by remember { mutableStateOf(false) }
+    var titleExpanded by remember(video?.bvid) { mutableStateOf(false) }
+    val avatarReq = remember(ownerAvatarModel) { buildThumbRequest(context, ownerAvatarModel, 128) }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        // Long-press 2.0x speed indicator pill (always visible while holding)
+        AnimatedVisibility(
+            visible = isLongPress2x,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 54.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Color.Black.copy(alpha = 0.72f))
+                    .border(1.dp, BiliPink.copy(alpha = 0.85f), RoundedCornerShape(18.dp))
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Default.FastForward, contentDescription = null, tint = BiliPink, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(5.dp))
+                Text("2.0x 倍速快进中", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+
+        // Main Story HUD (toggleable for clean cinema view)
+        AnimatedVisibility(
+            visible = controlsVisible,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                // Top gradient scrim
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(110.dp)
+                        .align(Alignment.TopCenter)
+                        .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.65f), Color.Transparent)))
+                )
+
+                // Bottom gradient scrim
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(250.dp)
+                        .align(Alignment.BottomCenter)
+                        .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.82f))))
+                )
+
+                // Minimal Top Bar
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = onExitToStandard, modifier = Modifier.size(36.dp)) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "退出竖屏模式",
+                            tint = Color.White
+                        )
+                    }
+                    Text(
+                        text = "常规模式",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color.Black.copy(alpha = 0.35f))
+                            .clickable { onExitToStandard() }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                    if (!queueLabel.isNullOrBlank()) {
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = queueLabel,
+                            color = Color.White.copy(alpha = 0.85f),
+                            fontSize = 11.sp,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color.Black.copy(alpha = 0.32f))
+                                .padding(horizontal = 7.dp, vertical = 3.dp)
+                        )
+                    }
+
+                    Spacer(Modifier.weight(1f))
+
+                    // Fit / Fill toggle pill
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color.Black.copy(alpha = 0.35f))
+                            .clickable { onToggleScaleMode() }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.AspectRatio, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text(
+                            text = if (scaleMode == VideoScaleMode.FILL) "铺满" else "适应",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+
+                    Spacer(Modifier.width(6.dp))
+
+                    // Speed dropdown
+                    Box {
+                        Text(
+                            text = if (playbackSpeed == 1.0f) "倍速" else "${playbackSpeed}x",
+                            color = if (playbackSpeed != 1.0f) BiliPink else Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color.Black.copy(alpha = 0.35f))
+                                .clickable { speedMenuExpanded = true }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                        DropdownMenu(
+                            expanded = speedMenuExpanded,
+                            onDismissRequest = { speedMenuExpanded = false }
+                        ) {
+                            listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f).forEach { spd ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            "${spd}x",
+                                            color = if (spd == playbackSpeed) BiliPink else MaterialTheme.colorScheme.onSurface,
+                                            fontWeight = if (spd == playbackSpeed) FontWeight.Bold else FontWeight.Normal
+                                        )
+                                    },
+                                    onClick = {
+                                        onSelectSpeed(spd)
+                                        speedMenuExpanded = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.width(6.dp))
+
+                    // Landscape switch pill
+                    Text(
+                        text = "横屏",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color.Black.copy(alpha = 0.35f))
+                            .clickable { onSwitchToLandscape() }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+
+                // Bottom-left Video Info Block
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .navigationBarsPadding()
+                        .padding(start = 14.dp, end = 86.dp, bottom = 36.dp)
+                        .clickable { titleExpanded = !titleExpanded },
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "@${video?.ownerName?.ifBlank { "UP主" } ?: "UP主"}",
+                            style = TextStyle(
+                                color = Color.White,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                shadow = crispOverlayShadow
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (qualityBadge.isNotBlank()) {
+                            Text(
+                                text = qualityBadge,
+                                color = Color.White,
+                                fontSize = 10.sp,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(BiliPink.copy(alpha = 0.85f))
+                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = video?.title.orEmpty(),
+                        style = TextStyle(
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp,
+                            shadow = crispOverlayShadow
+                        ),
+                        maxLines = if (titleExpanded) 5 else 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (titleExpanded && !video?.desc.isNullOrBlank()) {
+                        Text(
+                            text = video?.desc.orEmpty(),
+                            style = TextStyle(
+                                color = Color.White.copy(alpha = 0.82f),
+                                fontSize = 11.sp,
+                                lineHeight = 15.sp,
+                                shadow = crispOverlayShadow
+                            ),
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    val hintParts = buildList {
+                        add("离线已缓存 $totalCachedComments 评")
+                        add("长按2x快进")
+                        if (!queueLabel.isNullOrBlank()) add("上下滑切视频")
+                    }
+                    Text(
+                        text = hintParts.joinToString(" · "),
+                        style = TextStyle(
+                            color = Color.White.copy(alpha = 0.68f),
+                            fontSize = 10.sp,
+                            shadow = crispOverlayShadow
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                // Right-side Ergonomic Action Rail (one-handed thumb control!)
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .navigationBarsPadding()
+                        .padding(end = 10.dp, bottom = 36.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    // UP Avatar
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .border(1.5.dp, Color.White, CircleShape)
+                            .background(Color.DarkGray)
+                            .clickable { onExitToStandard() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (avatarReq != null) {
+                            AsyncImage(
+                                model = avatarReq,
+                                contentDescription = video?.ownerName,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Text(
+                                text = video?.ownerName?.take(1)?.ifBlank { "B" } ?: "B",
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 16.sp
+                            )
+                        }
+                    }
+
+                    RailActionButton(
+                        icon = Icons.Outlined.ThumbUp,
+                        label = FormatUtils.formatCount(video?.likeCount ?: 0L),
+                        onClick = onExitToStandard
+                    )
+
+                    RailActionButton(
+                        icon = Icons.Outlined.ChatBubbleOutline,
+                        label = if (totalCachedComments > 0) FormatUtils.formatCount(totalCachedComments) else "评论",
+                        tint = Color.White,
+                        onClick = onOpenComments
+                    )
+
+                    if (hasDanmaku) {
+                        RailActionButton(
+                            icon = if (showDanmaku) Icons.Default.Subtitles else Icons.Default.SubtitlesOff,
+                            label = if (showDanmaku) "弹幕开" else "弹幕关",
+                            tint = if (showDanmaku) BiliPink else Color.White,
+                            onClick = onToggleDanmaku
+                        )
+                    }
+
+                    RailActionButton(
+                        icon = Icons.Default.MovieCreation,
+                        label = "导MP4",
+                        onClick = onExportMp4
+                    )
+
+                    RailActionButton(
+                        icon = Icons.Default.ScreenRotation,
+                        label = "横屏",
+                        onClick = onSwitchToLandscape
+                    )
+                }
+            }
+        }
+
+        // Center Play / Pause / Replay circle:
+        // Always visible when paused or ended so user can tap immediately to play/replay!
+        AnimatedVisibility(
+            visible = !isPlaying,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.Center)
+        ) {
+            IconButton(
+                onClick = onTogglePlay,
+                modifier = Modifier
+                    .size(64.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.50f))
+            ) {
+                Icon(
+                    imageVector = Icons.Default.PlayArrow,
+                    contentDescription = "播放 / 重播",
+                    tint = Color.White,
+                    modifier = Modifier.size(40.dp)
+                )
+            }
+        }
+
+        // Subtle pause tap target in center when HUD is visible and playing
+        if (controlsVisible && isPlaying) {
+            IconButton(
+                onClick = onTogglePlay,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(56.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.34f))
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Pause,
+                    contentDescription = "暂停",
+                    tint = Color.White.copy(alpha = 0.92f),
+                    modifier = Modifier.size(32.dp)
+                )
+            }
+        }
+
+        // Always-visible razor-thin interactive bottom progress bar (isolated clock reader -> ZERO parent recompositions!)
+        PortraitThinSeekBar(
+            clock = clock,
+            onSeek = onSeek,
+            modifier = Modifier
+                .fillMaxWidth()
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+        )
+    }
+}
+
+@Composable
+private fun RailActionButton(
+    icon: ImageVector,
+    label: String,
+    tint: Color = Color.White,
+    onClick: () -> Unit
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 4.dp, vertical = 2.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = tint,
+            modifier = Modifier.size(29.dp)
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = label,
+            style = TextStyle(
+                color = Color.White,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                shadow = crispOverlayShadow
+            ),
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun PortraitThinSeekBar(
+    clock: PlaybackClockState,
+    onSeek: (Long) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var isDragging by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableFloatStateOf(0f) }
+    var barWidthPx by remember { mutableIntStateOf(1) }
+
+    val durMs = clock.durationMs.coerceAtLeast(1L)
+    val displayFraction = if (isDragging) dragFraction else (clock.posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f)
+    val displayPosMs = (displayFraction * durMs).toLong()
+    val trackHeight by animateDpAsState(if (isDragging) 6.dp else 2.5.dp, label = "thin_bar_h")
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        if (isDragging) {
+            Box(
+                modifier = Modifier
+                    .padding(bottom = 12.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color.Black.copy(alpha = 0.72f))
+                    .padding(horizontal = 14.dp, vertical = 6.dp)
+            ) {
+                Text(
+                    text = "${FormatUtils.formatDurationMs(displayPosMs)} / ${FormatUtils.formatDurationMs(durMs)}",
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(28.dp)
+                .padding(horizontal = 10.dp)
+                .onSizeChanged { barWidthPx = it.width.coerceAtLeast(1) }
+                .pointerInput(durMs) {
+                    detectTapGestures { offset ->
+                        val frac = (offset.x / barWidthPx.toFloat()).coerceIn(0f, 1f)
+                        onSeek((frac * durMs).toLong())
+                    }
+                }
+                .pointerInput(durMs) {
+                    detectHorizontalDragGestures(
+                        onDragStart = { offset ->
+                            isDragging = true
+                            dragFraction = (offset.x / barWidthPx.toFloat()).coerceIn(0f, 1f)
+                        },
+                        onHorizontalDrag = { change, _ ->
+                            change.consume()
+                            dragFraction = (change.position.x / barWidthPx.toFloat()).coerceIn(0f, 1f)
+                        },
+                        onDragEnd = {
+                            onSeek((dragFraction * durMs).toLong())
+                            isDragging = false
+                        },
+                        onDragCancel = {
+                            isDragging = false
+                        }
+                    )
+                },
+            contentAlignment = Alignment.BottomStart
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp)
+                    .height(trackHeight)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(Color.White.copy(alpha = if (isDragging) 0.35f else 0.24f))
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(displayFraction)
+                        .fillMaxHeight()
+                        .background(if (isDragging) Color.White else BiliPink)
+                )
+            }
+            if (isDragging) {
+                val thumbSizePx = with(LocalDensity.current) { 14.dp.toPx() }
+                val thumbOffsetX = ((barWidthPx * displayFraction) - thumbSizePx * 0.5f)
+                    .roundToInt()
+                    .coerceIn(0, (barWidthPx - thumbSizePx.roundToInt()).coerceAtLeast(0))
+                Box(
+                    modifier = Modifier
+                        .padding(bottom = 4.dp)
+                        .offset { IntOffset(thumbOffsetX, 0) }
+                        .size(14.dp)
+                        .clip(CircleShape)
+                        .background(Color.White)
+                        .border(2.dp, BiliPink, CircleShape)
+                )
+            }
+        }
+    }
+}

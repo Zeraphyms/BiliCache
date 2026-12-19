@@ -18,7 +18,8 @@ data class AppSettings(
     val defaultHotAvatarLimit: Int = 500,
     val cacheDanmaku: Boolean = true,
     val safeThrottle: Boolean = true,
-    val showDanmakuByDefault: Boolean = true
+    val showDanmakuByDefault: Boolean = true,
+    val autoVerticalModeForPortrait: Boolean = true
 )
 
 class SettingsStore(context: Context) {
@@ -40,7 +41,8 @@ class SettingsStore(context: Context) {
             defaultHotAvatarLimit = prefs.getInt("defaultHotAvatarLimit", 500),
             cacheDanmaku = prefs.getBoolean("cacheDanmaku", true),
             safeThrottle = prefs.getBoolean("safeThrottle", true),
-            showDanmakuByDefault = prefs.getBoolean("showDanmakuByDefault", true)
+            showDanmakuByDefault = prefs.getBoolean("showDanmakuByDefault", true),
+            autoVerticalModeForPortrait = prefs.getBoolean("autoVerticalModeForPortrait", true)
         )
     }
 
@@ -59,6 +61,7 @@ class SettingsStore(context: Context) {
             .putBoolean("cacheDanmaku", next.cacheDanmaku)
             .putBoolean("safeThrottle", next.safeThrottle)
             .putBoolean("showDanmakuByDefault", next.showDanmakuByDefault)
+            .putBoolean("autoVerticalModeForPortrait", next.autoVerticalModeForPortrait)
             .apply()
     }
 }

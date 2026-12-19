@@ -314,6 +314,9 @@ fun ProfileScreen(container: AppContainer) {
                 SettingSwitch("播放时默认开启离线弹幕", settings.showDanmakuByDefault) { v ->
                     container.settingsStore.update { it.copy(showDanmakuByDefault = v) }
                 }
+                SettingSwitch("竖屏视频自动进入竖屏播放模式", settings.autoVerticalModeForPortrait) { v ->
+                    container.settingsStore.update { it.copy(autoVerticalModeForPortrait = v) }
+                }
                 SettingSwitch("默认缓存全量楼中楼回复", settings.cacheSubReplies) { v ->
                     container.settingsStore.update { it.copy(cacheSubReplies = v) }
                 }

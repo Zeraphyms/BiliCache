@@ -8,6 +8,7 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -42,6 +43,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.IosShare
@@ -51,6 +54,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.StayCurrentPortrait
 import androidx.compose.material.icons.outlined.MonetizationOn
 import androidx.compose.material.icons.outlined.PlayCircleOutline
 import androidx.compose.material.icons.outlined.Share
@@ -91,12 +95,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -109,6 +116,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.exoplayer.ExoPlayer
@@ -120,6 +128,7 @@ import coil.compose.AsyncImage
 import com.bilicache.app.AppContainer
 import com.bilicache.app.data.db.CachedPageEntity
 import com.bilicache.app.data.db.CachedVideoEntity
+import com.bilicache.app.data.model.CacheStatus
 import com.bilicache.app.data.model.CommentPicture
 import com.bilicache.app.ui.comments.CommentListSnapshot
 import com.bilicache.app.ui.comments.CommentSectionTab
@@ -170,10 +179,20 @@ fun PlayerScreen(
     val activity = context as? Activity
     val scope = rememberCoroutineScope()
 
-    val video by container.database.videoDao().observeVideo(bvid).collectAsState(initial = null)
-    val pages by container.database.videoDao().observePages(bvid).collectAsState(initial = emptyList())
+    // Mutable activeBvid allows seamless vertical-swipe switching between cached videos without ExoPlayer tear-down
+    var activeBvid by remember(bvid) { mutableStateOf(bvid) }
+    val allLibraryVideos by container.database.videoDao().observeAllVideos().collectAsState(initial = emptyList())
+    val playableBvids = remember(allLibraryVideos) {
+        allLibraryVideos
+            .filter { it.status == CacheStatus.COMPLETED.name || it.videoFilePath.isNotBlank() }
+            .map { it.bvid }
+    }
+
+    val video by container.database.videoDao().observeVideo(activeBvid).collectAsState(initial = null)
+    val pages by container.database.videoDao().observePages(activeBvid).collectAsState(initial = emptyList())
     val settings by container.settingsStore.settings.collectAsState()
     val activeTasks by container.cacheEngine.activeTasks.collectAsState()
+    val mp4ExportController = rememberMp4ExportController(container)
 
     val oid = video?.aid ?: 0L
     var sortMode by remember { mutableStateOf(CommentSortMode.HOT) }
@@ -205,15 +224,19 @@ fun PlayerScreen(
         }
     }.collectAsState(initial = CommentListSnapshot())
 
+    val videoObjRaw = video
+    val videoMatchesActive = videoObjRaw?.bvid == activeBvid
+
     // Current selected page (multi-P support)
-    var currentCid by remember(bvid) { mutableLongStateOf(0L) }
-    LaunchedEffect(video?.cid, video?.lastPlayedCid, pages) {
+    var currentCid by remember(activeBvid) { mutableLongStateOf(0L) }
+    LaunchedEffect(activeBvid, videoObjRaw?.bvid, videoObjRaw?.cid, videoObjRaw?.lastPlayedCid, pages) {
+        if (!videoMatchesActive) return@LaunchedEffect
         if (currentCid == 0L) {
-            val savedCid = video?.lastPlayedCid ?: 0L
+            val savedCid = videoObjRaw?.lastPlayedCid ?: 0L
             currentCid = when {
                 savedCid > 0L && pages.any { it.cid == savedCid && it.videoFilePath.isNotBlank() } -> savedCid
                 pages.any { it.videoFilePath.isNotBlank() } -> pages.first { it.videoFilePath.isNotBlank() }.cid
-                else -> video?.cid ?: 0L
+                else -> videoObjRaw?.cid ?: 0L
             }
         }
     }
@@ -245,9 +268,9 @@ fun PlayerScreen(
     }
 
     // Prepare local DASH (MergingMediaSource) or single MP4 media source
-    var restoredInitialPos by remember(bvid) { mutableStateOf(false) }
-    LaunchedEffect(activeVideoPath, activeAudioPath) {
-        if (activeVideoPath.isBlank() || !File(activeVideoPath).exists()) return@LaunchedEffect
+    var restoredInitialPos by remember(activeBvid) { mutableStateOf(false) }
+    LaunchedEffect(activeVideoPath, activeAudioPath, activeBvid, videoMatchesActive) {
+        if (!videoMatchesActive || activeVideoPath.isBlank() || !File(activeVideoPath).exists()) return@LaunchedEffect
         val dataSourceFactory = DefaultDataSource.Factory(context)
         val videoUri = Uri.fromFile(File(activeVideoPath))
         val videoSource = ProgressiveMediaSource.Factory(dataSourceFactory)
@@ -265,7 +288,7 @@ fun PlayerScreen(
         exoPlayer.setMediaSource(finalSource)
         exoPlayer.prepare()
         if (!restoredInitialPos) {
-            val savedPos = video?.lastPlayedPosMs ?: 0L
+            val savedPos = videoObjRaw?.lastPlayedPosMs ?: 0L
             if (savedPos > 3000L) {
                 exoPlayer.seekTo(savedPos)
             }
@@ -277,10 +300,18 @@ fun PlayerScreen(
     val clock = remember { PlaybackClockState() }
     var isPlaying by remember { mutableStateOf(true) }
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
+    var isLongPress2x by remember { mutableStateOf(false) }
+    var speedBeforeLongPress by remember { mutableFloatStateOf(1.0f) }
     var seekRevision by remember { mutableIntStateOf(0) }
-    var isFullscreen by remember { mutableStateOf(false) }
+    var viewMode by remember { mutableStateOf(PlayerViewMode.STANDARD) }
+    var portraitScaleMode by remember { mutableStateOf(VideoScaleMode.FIT) }
+    var showVerticalComments by remember { mutableStateOf(false) }
+    var autoModeAppliedBvid by remember { mutableStateOf<String?>(null) }
     var controlsVisible by remember { mutableStateOf(true) }
     var hudText by remember { mutableStateOf<String?>(null) }
+
+    val isPortraitFull = viewMode == PlayerViewMode.PORTRAIT_FULL
+    val isLandscapeFull = viewMode == PlayerViewMode.LANDSCAPE_FULL
 
     // ExoPlayer stays in STATE_ENDED after reaching the end. Calling play() alone does
     // not rewind it, so every play button (center overlay and seek row) must restart
@@ -299,7 +330,28 @@ fun PlayerScreen(
         exoPlayer.play()
     }
 
-    DisposableEffect(exoPlayer) {
+    fun switchToNeighborVideo(step: Int) {
+        val nextBvid = PortraitModeHelper.resolveNeighborBvid(playableBvids, activeBvid, step) ?: return
+        val outgoingBvid = activeBvid
+        val outgoingPos = exoPlayer.currentPosition
+        val outgoingCid = currentCid
+        scope.launch(Dispatchers.IO) {
+            if (outgoingPos > 0L) {
+                container.database.videoDao().updatePlaybackPosition(outgoingBvid, outgoingPos, outgoingCid)
+            }
+        }
+        activeBvid = nextBvid
+        showVerticalComments = false
+        clock.posMs = 0L
+        seekRevision++
+        controlsVisible = true
+        val targetTitle = allLibraryVideos.firstOrNull { it.bvid == nextBvid }?.title.orEmpty()
+        if (targetTitle.isNotBlank()) {
+            Toast.makeText(context, "已切换：$targetTitle", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    DisposableEffect(exoPlayer, activeBvid, settings.autoVerticalModeForPortrait) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
@@ -314,59 +366,85 @@ fun PlayerScreen(
                     controlsVisible = true
                 }
             }
+
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (autoModeAppliedBvid != activeBvid && videoSize.width > 0 && videoSize.height > 0) {
+                    autoModeAppliedBvid = activeBvid
+                    if (PortraitModeHelper.isPortraitAspect(videoSize.width, videoSize.height)) {
+                        portraitScaleMode = VideoScaleMode.FILL
+                        if (viewMode == PlayerViewMode.STANDARD && settings.autoVerticalModeForPortrait) {
+                            viewMode = PlayerViewMode.PORTRAIT_FULL
+                            controlsVisible = true
+                        }
+                    } else if (viewMode == PlayerViewMode.PORTRAIT_FULL) {
+                        portraitScaleMode = VideoScaleMode.FIT
+                    }
+                }
+            }
         }
         exoPlayer.addListener(listener)
         onDispose { exoPlayer.removeListener(listener) }
     }
 
-    // Decoupled seek-bar clock polling: ONLY runs at 300ms while controls overlay is visible!
+    // Decoupled seek-bar clock polling: runs while controls overlay OR portrait thin seekbar is visible!
     // (DanmakuOverlay runs its own hardware-VSync interpolated clock with ZERO recompositions!)
-    LaunchedEffect(exoPlayer, controlsVisible, isPlaying) {
+    LaunchedEffect(exoPlayer, controlsVisible, isPlaying, isPortraitFull) {
         clock.posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
         val d0 = exoPlayer.duration
         if (d0 > 0L) clock.durationMs = d0
-        if (!controlsVisible) return@LaunchedEffect
-        while (true) {
-            delay(300L)
+        if (!controlsVisible && !isPortraitFull) return@LaunchedEffect
+        while (isPlaying || controlsVisible) {
+            delay(if (isPortraitFull) 250L else 300L)
             clock.posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
             val d = exoPlayer.duration
             if (d > 0L) clock.durationMs = d
         }
     }
 
-    // Auto-hide controls after 3.5s when playing
-    LaunchedEffect(controlsVisible, isPlaying) {
-        if (controlsVisible && isPlaying) {
+    // Auto-hide controls after 3.5s when playing in STANDARD / LANDSCAPE_FULL
+    // (In PORTRAIT_FULL Story mode, HUD stays accessible until user taps screen to toggle clean cinema mode.)
+    LaunchedEffect(controlsVisible, isPlaying, isPortraitFull) {
+        if (controlsVisible && isPlaying && !isPortraitFull) {
             delay(3500L)
             controlsVisible = false
         }
     }
 
-    // Fullscreen orientation & immersive system bars
-    LaunchedEffect(isFullscreen) {
+    // Orientation & immersive system bars for all 3 playback modes
+    LaunchedEffect(viewMode) {
         if (activity != null) {
             val window = activity.window
             val insetsController = WindowCompat.getInsetsController(window, window.decorView)
-            if (isFullscreen) {
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                insetsController.systemBarsBehavior =
-                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                insetsController.hide(WindowInsetsCompat.Type.systemBars())
-            } else {
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                insetsController.show(WindowInsetsCompat.Type.systemBars())
+            when (viewMode) {
+                PlayerViewMode.LANDSCAPE_FULL -> {
+                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    insetsController.systemBarsBehavior =
+                        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    insetsController.hide(WindowInsetsCompat.Type.systemBars())
+                }
+                PlayerViewMode.PORTRAIT_FULL -> {
+                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    insetsController.systemBarsBehavior =
+                        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    insetsController.hide(WindowInsetsCompat.Type.systemBars())
+                }
+                PlayerViewMode.STANDARD -> {
+                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    insetsController.show(WindowInsetsCompat.Type.systemBars())
+                }
             }
         }
     }
 
-    // Save playback progress and release ExoPlayer cleanly
+    // Save playback progress when leaving PlayerScreen & release ExoPlayer cleanly
     DisposableEffect(Unit) {
         onDispose {
             val pos = exoPlayer.currentPosition
             val cidSave = currentCid
+            val bvidSave = activeBvid
             scope.launch(Dispatchers.IO) {
                 if (pos > 0L) {
-                    container.database.videoDao().updatePlaybackPosition(bvid, pos, cidSave)
+                    container.database.videoDao().updatePlaybackPosition(bvidSave, pos, cidSave)
                 }
             }
             exoPlayer.release()
@@ -412,8 +490,9 @@ fun PlayerScreen(
     BackHandler {
         when {
             galleryState != null -> galleryState = null
-            isFullscreen -> isFullscreen = false
             selectedRootItem != null -> selectedRootItem = null
+            showVerticalComments -> showVerticalComments = false
+            viewMode != PlayerViewMode.STANDARD -> viewMode = PlayerViewMode.STANDARD
             else -> onBack()
         }
     }
@@ -428,25 +507,91 @@ fun PlayerScreen(
         }
     }
 
-    val videoObj = video
+    val videoObj = if (videoMatchesActive) videoObjRaw else null
     val totalCachedComments = commentSnapshot.totalCachedCount
-    val isRefreshingComments = activeTasks.containsKey(bvid)
+    val isRefreshingComments = activeTasks.containsKey(activeBvid)
+    val curQueueIdx = remember(playableBvids, activeBvid) { playableBvids.indexOf(activeBvid) }
+    val queueLabel = if (playableBvids.size > 1 && curQueueIdx >= 0) "${curQueueIdx + 1}/${playableBvids.size}" else null
+    val hasPrevVideo = curQueueIdx > 0
+    val hasNextVideo = curQueueIdx in 0 until (playableBvids.size - 1)
+    val portraitVideoWeight by animateFloatAsState(
+        targetValue = if (isPortraitFull && showVerticalComments) 0.38f else 1f,
+        label = "portrait_video_weight"
+    )
+
+    val triggerExportCurrentPage: () -> Unit = {
+        val v = videoObj
+        if (v != null) {
+            val vPath = activePage?.videoFilePath?.ifBlank { v.videoFilePath } ?: v.videoFilePath
+            val aPath = activePage?.audioFilePath?.ifBlank { v.audioFilePath } ?: v.audioFilePath
+            if (vPath.isBlank() || !File(vPath).exists()) {
+                Toast.makeText(context, "当前分P尚未缓存完本地视频文件", Toast.LENGTH_SHORT).show()
+            } else {
+                val isMulti = pages.size > 1
+                mp4ExportController.exportSource(
+                    Mp4ExportSource(
+                        bvid = v.bvid,
+                        title = v.title,
+                        page = if (isMulti) activePage?.page else null,
+                        partTitle = if (isMulti) activePage?.partTitle else null,
+                        partLabel = if (isMulti && activePage != null) "P${activePage.page} ${activePage.partTitle}" else null,
+                        videoFilePath = vPath,
+                        audioFilePath = aPath.takeIf { it.isNotBlank() && File(it).exists() }.orEmpty(),
+                        durationSec = activePage?.durationSec?.takeIf { it > 0 } ?: v.durationSec
+                    )
+                )
+            }
+        }
+    }
+
+    val startLongPress2x: () -> Unit = {
+        if (!isLongPress2x) {
+            speedBeforeLongPress = playbackSpeed
+            isLongPress2x = true
+            playbackSpeed = 2.0f
+            exoPlayer.playbackParameters = PlaybackParameters(2.0f)
+        }
+    }
+
+    val endLongPress2x: () -> Unit = {
+        if (isLongPress2x) {
+            isLongPress2x = false
+            playbackSpeed = speedBeforeLongPress
+            exoPlayer.playbackParameters = PlaybackParameters(speedBeforeLongPress)
+        }
+    }
+
+    val targetResizeMode = if (
+        isPortraitFull &&
+        !showVerticalComments &&
+        portraitScaleMode == VideoScaleMode.FILL
+    ) {
+        AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+    } else {
+        AspectRatioFrameLayout.RESIZE_MODE_FIT
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(if (isFullscreen) Color.Black else MaterialTheme.colorScheme.background)
+            .background(if (viewMode != PlayerViewMode.STANDARD) Color.Black else MaterialTheme.colorScheme.background)
     ) {
-        // 1. Top Video Player Container
+        // 1. Video Player Container (seamlessly adapts between STANDARD 16:9, PORTRAIT_FULL 100%/38%, and LANDSCAPE_FULL!)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .then(
-                    if (isFullscreen) Modifier.fillMaxSize()
-                    else Modifier
-                        .background(Color.Black)
-                        .statusBarsPadding()
-                        .aspectRatio(16f / 9f)
+                    when (viewMode) {
+                        PlayerViewMode.LANDSCAPE_FULL -> Modifier.fillMaxSize()
+                        PlayerViewMode.PORTRAIT_FULL -> Modifier
+                            .weight(portraitVideoWeight)
+                            .fillMaxWidth()
+                            .clipToBounds()
+                        PlayerViewMode.STANDARD -> Modifier
+                            .background(Color.Black)
+                            .statusBarsPadding()
+                            .aspectRatio(16f / 9f)
+                    }
                 )
                 .background(Color.Black)
         ) {
@@ -456,11 +601,14 @@ fun PlayerScreen(
                         PlayerView(ctx).apply {
                             player = exoPlayer
                             useController = false
-                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            resizeMode = targetResizeMode
                             keepScreenOn = true
                         }
                     },
-                    update = { it.player = exoPlayer },
+                    update = { view ->
+                        if (view.player != exoPlayer) view.player = exoPlayer
+                        if (view.resizeMode != targetResizeMode) view.resizeMode = targetResizeMode
+                    },
                     modifier = Modifier.fillMaxSize()
                 )
             } else {
@@ -499,24 +647,186 @@ fun PlayerScreen(
                 seekRevision = seekRevision,
                 playerPosProvider = { exoPlayer.currentPosition.coerceAtLeast(0L) },
                 visible = showDanmaku,
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier.fillMaxSize().clipToBounds()
             )
 
-            // Touch Gesture Layer (reads clock inside gesture handlers -> ZERO recompositions!)
-            PlayerGestureLayer(
-                context = context,
-                activity = activity,
-                exoPlayer = exoPlayer,
-                clock = clock,
-                onSingleTap = { controlsVisible = !controlsVisible },
-                onTogglePlay = { togglePlayback() },
-                onSeekTo = { pos ->
-                    exoPlayer.seekTo(pos)
-                    clock.posMs = pos
-                    seekRevision++
-                },
-                onHudUpdate = { hudText = it }
-            )
+            // Gesture & HUD layers switched cleanly by active PlayerViewMode
+            when {
+                isPortraitFull && showVerticalComments -> {
+                    // Tapping the top 38% playing video closes the comment drawer back to 100% portrait fullscreen!
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clickable { showVerticalComments = false }
+                    ) {
+                        IconButton(
+                            onClick = { togglePlayback() },
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.36f))
+                        ) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                contentDescription = if (isPlaying) "暂停" else "播放",
+                                tint = Color.White,
+                                modifier = Modifier.size(28.dp)
+                            )
+                        }
+                    }
+                }
+                isPortraitFull -> {
+                    PortraitGestureLayer(
+                        context = context,
+                        activity = activity,
+                        exoPlayer = exoPlayer,
+                        clock = clock,
+                        hasPrevVideo = hasPrevVideo,
+                        hasNextVideo = hasNextVideo,
+                        onSingleTap = { controlsVisible = !controlsVisible },
+                        onTogglePlay = { togglePlayback() },
+                        onSeekTo = { pos ->
+                            exoPlayer.seekTo(pos)
+                            clock.posMs = pos
+                            seekRevision++
+                        },
+                        onLongPressSpeedStart = startLongPress2x,
+                        onLongPressSpeedEnd = endLongPress2x,
+                        onSwitchNeighbor = { step -> switchToNeighborVideo(step) },
+                        onHudUpdate = { hudText = it }
+                    )
+
+                    val ownerAvatarModel = remember(videoObj?.ownerFaceLocalPath, videoObj?.ownerFaceUrl) {
+                        resolveImageModel(videoObj?.ownerFaceLocalPath, videoObj?.ownerFaceUrl, container.mediaCacheManager)
+                    }
+                    PortraitPlayerOverlay(
+                        video = videoObj,
+                        ownerAvatarModel = ownerAvatarModel,
+                        qualityBadge = activePage?.qualityDesc?.ifBlank { videoObj?.qualityDesc.orEmpty() }
+                            ?: videoObj?.qualityDesc.orEmpty(),
+                        totalCachedComments = totalCachedComments,
+                        queueLabel = queueLabel,
+                        isPlaying = isPlaying,
+                        isLongPress2x = isLongPress2x,
+                        controlsVisible = controlsVisible,
+                        clock = clock,
+                        playbackSpeed = playbackSpeed,
+                        scaleMode = portraitScaleMode,
+                        showDanmaku = showDanmaku,
+                        hasDanmaku = danmakus.isNotEmpty(),
+                        onExitToStandard = {
+                            showVerticalComments = false
+                            viewMode = PlayerViewMode.STANDARD
+                            controlsVisible = true
+                        },
+                        onSwitchToLandscape = {
+                            showVerticalComments = false
+                            viewMode = PlayerViewMode.LANDSCAPE_FULL
+                            controlsVisible = true
+                        },
+                        onToggleScaleMode = {
+                            portraitScaleMode = if (portraitScaleMode == VideoScaleMode.FIT) {
+                                VideoScaleMode.FILL
+                            } else {
+                                VideoScaleMode.FIT
+                            }
+                        },
+                        onTogglePlay = { togglePlayback() },
+                        onSeek = { pos ->
+                            exoPlayer.seekTo(pos)
+                            clock.posMs = pos
+                            seekRevision++
+                        },
+                        onToggleDanmaku = { showDanmaku = !showDanmaku },
+                        onSelectSpeed = { spd ->
+                            playbackSpeed = spd
+                            speedBeforeLongPress = spd
+                            exoPlayer.playbackParameters = PlaybackParameters(spd)
+                        },
+                        onOpenComments = {
+                            selectedRootItem = null
+                            showVerticalComments = true
+                        },
+                        onExportMp4 = triggerExportCurrentPage
+                    )
+                }
+                else -> {
+                    PlayerGestureLayer(
+                        context = context,
+                        activity = activity,
+                        exoPlayer = exoPlayer,
+                        clock = clock,
+                        onSingleTap = { controlsVisible = !controlsVisible },
+                        onTogglePlay = { togglePlayback() },
+                        onSeekTo = { pos ->
+                            exoPlayer.seekTo(pos)
+                            clock.posMs = pos
+                            seekRevision++
+                        },
+                        onLongPressSpeedStart = startLongPress2x,
+                        onLongPressSpeedEnd = endLongPress2x,
+                        onHudUpdate = { hudText = it }
+                    )
+
+                    if (isLongPress2x) {
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(top = 14.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color.Black.copy(alpha = 0.72f))
+                                .border(1.dp, BiliPink.copy(alpha = 0.85f), RoundedCornerShape(14.dp))
+                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.FastForward, contentDescription = null, tint = BiliPink, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("2.0x 快进中", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = controlsVisible,
+                        enter = fadeIn(),
+                        exit = fadeOut(),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        BiliPlayerControlsOverlay(
+                            title = videoObj?.title.orEmpty(),
+                            qualityBadge = activePage?.qualityDesc?.ifBlank { videoObj?.qualityDesc.orEmpty() }
+                                ?: videoObj?.qualityDesc.orEmpty(),
+                            isPlaying = isPlaying,
+                            clock = clock,
+                            playbackSpeed = playbackSpeed,
+                            showDanmaku = showDanmaku,
+                            hasDanmaku = danmakus.isNotEmpty(),
+                            isLandscapeFullscreen = isLandscapeFull,
+                            onBack = { if (isLandscapeFull) viewMode = PlayerViewMode.STANDARD else onBack() },
+                            onTogglePlay = { togglePlayback() },
+                            onSeek = { pos ->
+                                exoPlayer.seekTo(pos)
+                                clock.posMs = pos
+                                seekRevision++
+                            },
+                            onToggleDanmaku = { showDanmaku = !showDanmaku },
+                            onSelectSpeed = { spd ->
+                                playbackSpeed = spd
+                                speedBeforeLongPress = spd
+                                exoPlayer.playbackParameters = PlaybackParameters(spd)
+                            },
+                            onEnterPortraitFull = {
+                                showVerticalComments = false
+                                viewMode = PlayerViewMode.PORTRAIT_FULL
+                                controlsVisible = true
+                            },
+                            onToggleLandscapeFullscreen = {
+                                viewMode = if (isLandscapeFull) PlayerViewMode.STANDARD else PlayerViewMode.LANDSCAPE_FULL
+                            }
+                        )
+                    }
+                }
+            }
 
             if (hudText != null) {
                 Box(
@@ -534,42 +844,106 @@ fun PlayerScreen(
                     )
                 }
             }
+        }
 
-            androidx.compose.animation.AnimatedVisibility(
-                visible = controlsVisible,
-                enter = fadeIn(),
-                exit = fadeOut(),
-                modifier = Modifier.fillMaxSize()
+        // 2a. Non-Occluding Vertical Mode Comment Drawer (bottom 62% while video keeps playing smoothly in top 38%!)
+        if (isPortraitFull && showVerticalComments) {
+            Surface(
+                modifier = Modifier
+                    .weight(0.62f)
+                    .fillMaxWidth(),
+                shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
+                color = MaterialTheme.colorScheme.background
             ) {
-                BiliPlayerControlsOverlay(
-                    title = videoObj?.title.orEmpty(),
-                    qualityBadge = activePage?.qualityDesc?.ifBlank { videoObj?.qualityDesc.orEmpty() }
-                        ?: videoObj?.qualityDesc.orEmpty(),
-                    isPlaying = isPlaying,
-                    clock = clock,
-                    playbackSpeed = playbackSpeed,
-                    showDanmaku = showDanmaku,
-                    hasDanmaku = danmakus.isNotEmpty(),
-                    isFullscreen = isFullscreen,
-                    onBack = { if (isFullscreen) isFullscreen = false else onBack() },
-                    onTogglePlay = { togglePlayback() },
-                    onSeek = { pos ->
-                        exoPlayer.seekTo(pos)
-                        clock.posMs = pos
-                        seekRevision++
-                    },
-                    onToggleDanmaku = { showDanmaku = !showDanmaku },
-                    onSelectSpeed = { spd ->
-                        playbackSpeed = spd
-                        exoPlayer.playbackParameters = PlaybackParameters(spd)
-                    },
-                    onToggleFullscreen = { isFullscreen = !isFullscreen }
-                )
+                Box(modifier = Modifier.fillMaxSize()) {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(38.dp)
+                                    .height(4.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
+                            )
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "评论 ${if (totalCachedComments > 0) FormatUtils.formatCount(totalCachedComments) else ""}".trim(),
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            IconButton(
+                                onClick = {
+                                    selectedRootItem = null
+                                    showVerticalComments = false
+                                },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = "关闭评论区", modifier = Modifier.size(20.dp))
+                            }
+                        }
+                        HorizontalDivider(thickness = 0.6.dp)
+                        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                            CommentSectionTab(
+                                snapshot = commentSnapshot,
+                                totalReplyCountRemote = videoObj?.replyCountTotal ?: 0,
+                                sortMode = sortMode,
+                                onToggleSort = {
+                                    sortMode = if (sortMode == CommentSortMode.HOT) CommentSortMode.TIME else CommentSortMode.HOT
+                                },
+                                onTimestampClick = seekToTimestamp,
+                                onOpenSubReplies = { rootItem ->
+                                    selectedRootItem = rootItem
+                                    subReplySortByHot = false
+                                },
+                                onOpenImageGallery = { pics, idx ->
+                                    galleryState = pics to idx
+                                },
+                                onIncrementalRefresh = {
+                                    container.cacheEngine.incrementalUpdateComments(activeBvid, settings)
+                                    Toast.makeText(context, "开始联网增量更新评论区...", Toast.LENGTH_SHORT).show()
+                                }
+                            )
+                        }
+                    }
+
+                    // Sub-reply detail panel right inside the vertical comment drawer
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = selectedRootItem != null,
+                        enter = slideInVertically(initialOffsetY = { it }),
+                        exit = slideOutVertically(targetOffsetY = { it }),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        val root = selectedRootItem
+                        if (root != null) {
+                            SubReplyDetailPanel(
+                                rootItem = root,
+                                subReplyItems = activeSubReplyItems,
+                                sortByHot = subReplySortByHot,
+                                onToggleSort = { subReplySortByHot = !subReplySortByHot },
+                                onTimestampClick = seekToTimestamp,
+                                onOpenImageGallery = { pics, idx -> galleryState = pics to idx },
+                                onClose = { selectedRootItem = null }
+                            )
+                        }
+                    }
+                }
             }
         }
 
-        // 2. Portrait Bottom Section: `简介` | `评论` Tabs + SubReply Detail Overlay
-        if (!isFullscreen) {
+        // 2b. Standard Portrait Bottom Section: `简介` | `评论` Swipeable Tabs + SubReply Detail Overlay
+        if (viewMode == PlayerViewMode.STANDARD) {
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 Column(modifier = Modifier.fillMaxSize()) {
                     Row(
@@ -655,8 +1029,13 @@ fun PlayerScreen(
                                             }
                                         },
                                         onIncrementalUpdateComments = {
-                                            container.cacheEngine.incrementalUpdateComments(bvid, settings)
+                                            container.cacheEngine.incrementalUpdateComments(activeBvid, settings)
                                             Toast.makeText(context, "开始联网增量更新评论区...", Toast.LENGTH_SHORT).show()
+                                        },
+                                        onEnterPortraitFull = {
+                                            showVerticalComments = false
+                                            viewMode = PlayerViewMode.PORTRAIT_FULL
+                                            controlsVisible = true
                                         },
                                         onSwitchToComments = { scope.launch { tabPagerState.animateScrollToPage(1) } }
                                     )
@@ -679,7 +1058,7 @@ fun PlayerScreen(
                                         galleryState = pics to idx
                                     },
                                     onIncrementalRefresh = {
-                                        container.cacheEngine.incrementalUpdateComments(bvid, settings)
+                                        container.cacheEngine.incrementalUpdateComments(activeBvid, settings)
                                         Toast.makeText(context, "开始联网增量更新评论区...", Toast.LENGTH_SHORT).show()
                                     }
                                 )
@@ -731,25 +1110,47 @@ private fun PlayerGestureLayer(
     onSingleTap: () -> Unit,
     onTogglePlay: () -> Unit,
     onSeekTo: (Long) -> Unit,
+    onLongPressSpeedStart: () -> Unit,
+    onLongPressSpeedEnd: () -> Unit,
     onHudUpdate: (String?) -> Unit
 ) {
     val audioManager = remember(context) { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+    val haptic = LocalHapticFeedback.current
     val latestOnSingleTap by rememberUpdatedState(onSingleTap)
     val latestOnTogglePlay by rememberUpdatedState(onTogglePlay)
     val latestOnSeekTo by rememberUpdatedState(onSeekTo)
+    val latestOnSpeedStart by rememberUpdatedState(onLongPressSpeedStart)
+    val latestOnSpeedEnd by rememberUpdatedState(onLongPressSpeedEnd)
     val latestOnHudUpdate by rememberUpdatedState(onHudUpdate)
 
     var dragMode by remember { mutableIntStateOf(0) } // 0=none, 1=seek, 2=brightness, 3=volume
+    var seekStartMs by remember { mutableLongStateOf(0L) }
     var seekTargetMs by remember { mutableLongStateOf(0L) }
     var startBrightness by remember { mutableFloatStateOf(0.5f) }
     var startVolume by remember { mutableFloatStateOf(0.5f) }
+    var longPressBoosted by remember { mutableStateOf(false) }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .pointerInput(Unit) {
                 detectTapGestures(
+                    onPress = {
+                        try {
+                            tryAwaitRelease()
+                        } finally {
+                            if (longPressBoosted) {
+                                longPressBoosted = false
+                                latestOnSpeedEnd()
+                            }
+                        }
+                    },
                     onTap = { latestOnSingleTap() },
+                    onLongPress = {
+                        longPressBoosted = true
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        latestOnSpeedStart()
+                    },
                     onDoubleTap = { offset ->
                         val w = size.width.toFloat().coerceAtLeast(1f)
                         val cur = exoPlayer.currentPosition.coerceAtLeast(0L)
@@ -766,7 +1167,8 @@ private fun PlayerGestureLayer(
                 detectDragGestures(
                     onDragStart = {
                         dragMode = 0
-                        seekTargetMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        seekStartMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        seekTargetMs = seekStartMs
                         val attrs = activity?.window?.attributes
                         startBrightness = (attrs?.screenBrightness ?: 0.5f).let { if (it < 0f) 0.5f else it }
                         val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
@@ -774,6 +1176,7 @@ private fun PlayerGestureLayer(
                         startVolume = curVol.toFloat() / maxVol.toFloat()
                     },
                     onDrag = { change, dragAmount ->
+                        if (longPressBoosted) return@detectDragGestures
                         val w = size.width.toFloat().coerceAtLeast(1f)
                         val h = size.height.toFloat().coerceAtLeast(1f)
                         if (dragMode == 0) {
@@ -788,7 +1191,7 @@ private fun PlayerGestureLayer(
                                 val dur = exoPlayer.duration.coerceAtLeast(clock.durationMs).coerceAtLeast(1L)
                                 val deltaMs = ((dragAmount.x / w) * 90_000L).toLong()
                                 seekTargetMs = (seekTargetMs + deltaMs).coerceIn(0L, dur)
-                                latestOnHudUpdate("${FormatUtils.formatDurationMs(seekTargetMs)} / ${FormatUtils.formatDurationMs(dur)}")
+                                latestOnHudUpdate(PortraitModeHelper.formatSeekDeltaHud(seekTargetMs, seekStartMs, dur))
                             }
                             2 -> {
                                 startBrightness = (startBrightness - dragAmount.y / h).coerceIn(0.05f, 1f)
@@ -830,13 +1233,14 @@ private fun BiliPlayerControlsOverlay(
     playbackSpeed: Float,
     showDanmaku: Boolean,
     hasDanmaku: Boolean,
-    isFullscreen: Boolean,
+    isLandscapeFullscreen: Boolean,
     onBack: () -> Unit,
     onTogglePlay: () -> Unit,
     onSeek: (Long) -> Unit,
     onToggleDanmaku: () -> Unit,
     onSelectSpeed: (Float) -> Unit,
-    onToggleFullscreen: () -> Unit
+    onEnterPortraitFull: () -> Unit,
+    onToggleLandscapeFullscreen: () -> Unit
 ) {
     var speedMenuExpanded by remember { mutableStateOf(false) }
 
@@ -852,7 +1256,7 @@ private fun BiliPlayerControlsOverlay(
             IconButton(onClick = onBack, modifier = Modifier.size(36.dp)) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回", tint = Color.White)
             }
-            if (isFullscreen) {
+            if (isLandscapeFullscreen) {
                 Text(
                     text = title,
                     color = Color.White,
@@ -952,10 +1356,11 @@ private fun BiliPlayerControlsOverlay(
         PlaybackSeekRow(
             isPlaying = isPlaying,
             clock = clock,
-            isFullscreen = isFullscreen,
+            isLandscapeFullscreen = isLandscapeFullscreen,
             onTogglePlay = onTogglePlay,
             onSeek = onSeek,
-            onToggleFullscreen = onToggleFullscreen,
+            onEnterPortraitFull = onEnterPortraitFull,
+            onToggleLandscapeFullscreen = onToggleLandscapeFullscreen,
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter)
@@ -967,10 +1372,11 @@ private fun BiliPlayerControlsOverlay(
 private fun PlaybackSeekRow(
     isPlaying: Boolean,
     clock: PlaybackClockState,
-    isFullscreen: Boolean,
+    isLandscapeFullscreen: Boolean,
     onTogglePlay: () -> Unit,
     onSeek: (Long) -> Unit,
-    onToggleFullscreen: () -> Unit,
+    onEnterPortraitFull: () -> Unit,
+    onToggleLandscapeFullscreen: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val posMs = clock.posMs
@@ -1011,10 +1417,20 @@ private fun PlaybackSeekRow(
             color = Color.White,
             fontSize = 11.sp
         )
-        IconButton(onClick = onToggleFullscreen, modifier = Modifier.size(34.dp)) {
+        if (!isLandscapeFullscreen) {
+            IconButton(onClick = onEnterPortraitFull, modifier = Modifier.size(34.dp)) {
+                Icon(
+                    imageVector = Icons.Default.StayCurrentPortrait,
+                    contentDescription = "竖屏播放模式",
+                    tint = Color.White,
+                    modifier = Modifier.size(19.dp)
+                )
+            }
+        }
+        IconButton(onClick = onToggleLandscapeFullscreen, modifier = Modifier.size(34.dp)) {
             Icon(
-                imageVector = if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
-                contentDescription = "全屏切换",
+                imageVector = if (isLandscapeFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                contentDescription = "横屏全屏切换",
                 tint = Color.White,
                 modifier = Modifier.size(22.dp)
             )
@@ -1066,6 +1482,7 @@ private fun VideoIntroTab(
     container: AppContainer,
     onSelectPage: (CachedPageEntity) -> Unit,
     onIncrementalUpdateComments: () -> Unit,
+    onEnterPortraitFull: () -> Unit,
     onSwitchToComments: () -> Unit
 ) {
     val context = LocalContext.current
@@ -1291,6 +1708,16 @@ private fun VideoIntroTab(
                     }
                 }
                 Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onEnterPortraitFull,
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.StayCurrentPortrait, contentDescription = null, tint = BiliPink, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("进入沉浸竖屏播放模式（支持上滑切视频/长按2x）", color = BiliPink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                }
+                Spacer(Modifier.height(6.dp))
                 OutlinedButton(
                     onClick = {
                         val vPath = activePage?.videoFilePath?.ifBlank { video.videoFilePath } ?: video.videoFilePath
