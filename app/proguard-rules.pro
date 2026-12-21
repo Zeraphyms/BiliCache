@@ -23,3 +23,8 @@
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
+
+# jump3r MP3 encoder: only low-level mp3/mpg packages are used (no javax.sound.sampled)
+-dontwarn javax.sound.sampled.**
+-dontwarn de.sciss.jump3r.lowlevel.**
+-dontwarn de.sciss.jump3r.Main**

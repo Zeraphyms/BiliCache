@@ -162,12 +162,28 @@ data class DanmakuItem(
     val text: String
 )
 
+enum class AudioOutputFormat(
+    val label: String,
+    val shortLabel: String,
+    val extension: String,
+    val mimeType: String
+) {
+    ORIGINAL("保持原格式（默认）", "原格式", "m4s", "audio/mp4"),
+    M4A("M4A（无损封装/通用）", "M4A", "m4a", "audio/mp4"),
+    MP3("MP3（192 kbps）", "MP3", "mp3", "audio/mpeg"),
+    FLAC("FLAC（无损压缩）", "FLAC", "flac", "audio/flac"),
+    WAV("WAV（无损 PCM）", "WAV", "wav", "audio/wav")
+}
+
 data class CacheRequestOptions(
     val bvid: String,
     val quality: Int = 80,
     val selectedCids: List<Long> = emptyList(), // empty = default first P
+    val audioOnly: Boolean = false,
+    val audioOutputFormat: AudioOutputFormat = AudioOutputFormat.ORIGINAL,
+    val cacheComments: Boolean = true,
     val commentMode: Int = 3, // 3 = hot, 2 = latest
-    val maxMainComments: Int = 1000, // 0 = unlimited (all)
+    val maxMainComments: Int = 100, // 0 = unlimited (all)
     val cacheSubReplies: Boolean = true,
     val cacheCommentImages: Boolean = true,
     val cacheAvatarsAndEmotes: Boolean = true,

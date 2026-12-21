@@ -88,6 +88,9 @@ import com.bilicache.app.data.api.BiliCookieStore
 import com.bilicache.app.data.cache.PlaybackEndBehavior
 import com.bilicache.app.data.cache.ThemeMode
 import com.bilicache.app.data.model.BiliUserInfo
+import com.bilicache.app.ui.components.MAIN_COMMENT_LIMIT_PRESET_VALUES
+import com.bilicache.app.ui.components.MainCommentLimitSelector
+import com.bilicache.app.ui.components.parseCustomCommentLimit
 import com.bilicache.app.data.model.QrCodeSession
 import com.bilicache.app.data.model.QrPollState
 import com.bilicache.app.ui.components.BiliLevelBadge
@@ -366,36 +369,84 @@ fun ProfileScreen(container: AppContainer) {
                     Spacer(Modifier.width(6.dp))
                     Text("弹幕布局与屏蔽设置（横/竖屏独立）", color = BiliPink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                 }
-                SettingSwitch("默认缓存全量楼中楼回复", settings.cacheSubReplies) { v ->
-                    container.settingsStore.update { it.copy(cacheSubReplies = v) }
+                SettingSwitch("默认缓存评论区评论", settings.cacheComments) { v ->
+                    container.settingsStore.update { it.copy(cacheComments = v) }
                 }
-                SettingSwitch("默认缓存评论配图", settings.cacheCommentImages) { v ->
-                    container.settingsStore.update { it.copy(cacheCommentImages = v) }
-                }
-                SettingSwitch("默认缓存头像与表情包（全局去重）", settings.cacheAvatarsAndEmotes) { v ->
-                    container.settingsStore.update { it.copy(cacheAvatarsAndEmotes = v) }
-                }
-                if (settings.cacheAvatarsAndEmotes) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(
-                            500 to "热评前500头像",
-                            0 to "全部头像",
-                            -1 to "仅表情"
-                        ).forEach { (limit, label) ->
-                            FilterChip(
-                                selected = settings.defaultHotAvatarLimit == limit,
-                                onClick = { container.settingsStore.update { it.copy(defaultHotAvatarLimit = limit) } },
-                                label = { Text(label, fontSize = 11.sp) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                    selectedLabelColor = BiliPink
+                if (settings.cacheComments) {
+                    Text("默认主评论缓存上限（不含楼中楼）", fontSize = 13.sp, modifier = Modifier.padding(top = 2.dp))
+                    val initialIsCustomLimit = remember {
+                        settings.defaultMaxComments !in MAIN_COMMENT_LIMIT_PRESET_VALUES
+                    }
+                    var isCustomCommentLimit by remember { mutableStateOf(initialIsCustomLimit) }
+                    var customCommentLimitText by remember {
+                        mutableStateOf(
+                            if (initialIsCustomLimit && settings.defaultMaxComments > 0) {
+                                settings.defaultMaxComments.toString()
+                            } else {
+                                ""
+                            }
+                        )
+                    }
+                    val keptLimitDesc = if (settings.defaultMaxComments == 0) {
+                        "全部抓取"
+                    } else {
+                        "前${settings.defaultMaxComments}条"
+                    }
+                    MainCommentLimitSelector(
+                        selectedLimit = settings.defaultMaxComments,
+                        isCustomMode = isCustomCommentLimit,
+                        customText = customCommentLimitText,
+                        onSelectPreset = { limit ->
+                            isCustomCommentLimit = false
+                            container.settingsStore.update { it.copy(defaultMaxComments = limit) }
+                        },
+                        onSelectCustom = {
+                            isCustomCommentLimit = true
+                            parseCustomCommentLimit(customCommentLimitText)?.let { parsed ->
+                                container.settingsStore.update { it.copy(defaultMaxComments = parsed) }
+                            }
+                        },
+                        onCustomTextChange = { text ->
+                            customCommentLimitText = text
+                            parseCustomCommentLimit(text)?.let { parsed ->
+                                container.settingsStore.update { it.copy(defaultMaxComments = parsed) }
+                            }
+                        },
+                        helperTextWhenEmpty = "请输入大于 0 的整数，未填写前保持原设置（$keptLimitDesc）",
+                        errorTextWhenInvalid = "请输入大于 0 的整数（0 请选「全部抓取」），当前仍为 $keptLimitDesc",
+                        chipFontSizeSp = 11f
+                    )
+                    SettingSwitch("默认缓存全量楼中楼回复", settings.cacheSubReplies) { v ->
+                        container.settingsStore.update { it.copy(cacheSubReplies = v) }
+                    }
+                    SettingSwitch("默认缓存评论配图", settings.cacheCommentImages) { v ->
+                        container.settingsStore.update { it.copy(cacheCommentImages = v) }
+                    }
+                    SettingSwitch("默认缓存头像与表情包（全局去重）", settings.cacheAvatarsAndEmotes) { v ->
+                        container.settingsStore.update { it.copy(cacheAvatarsAndEmotes = v) }
+                    }
+                    if (settings.cacheAvatarsAndEmotes) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(
+                                500 to "热评前500头像",
+                                0 to "全部头像",
+                                -1 to "仅表情"
+                            ).forEach { (limit, label) ->
+                                FilterChip(
+                                    selected = settings.defaultHotAvatarLimit == limit,
+                                    onClick = { container.settingsStore.update { it.copy(defaultHotAvatarLimit = limit) } },
+                                    label = { Text(label, fontSize = 11.sp) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                        selectedLabelColor = BiliPink
+                                    )
                                 )
-                            )
+                            }
                         }
                     }
-                }
-                SettingSwitch("默认启用防风控安全限速", settings.safeThrottle) { v ->
-                    container.settingsStore.update { it.copy(safeThrottle = v) }
+                    SettingSwitch("默认启用防风控安全限速", settings.safeThrottle) { v ->
+                        container.settingsStore.update { it.copy(safeThrottle = v) }
+                    }
                 }
             }
         }

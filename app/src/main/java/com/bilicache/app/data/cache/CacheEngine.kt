@@ -6,6 +6,7 @@ import com.bilicache.app.data.db.BiliDatabase
 import com.bilicache.app.data.db.CachedCommentEntity
 import com.bilicache.app.data.db.CachedPageEntity
 import com.bilicache.app.data.db.CachedVideoEntity
+import com.bilicache.app.data.model.AudioOutputFormat
 import com.bilicache.app.data.model.CacheRequestOptions
 import com.bilicache.app.data.model.CacheStatus
 import com.bilicache.app.data.model.CommentMainPage
@@ -158,7 +159,8 @@ class CacheEngine(
     private val db: BiliDatabase,
     private val mediaCache: MediaCacheManager,
     private val httpClient: OkHttpClient,
-    private val onStartForeground: () -> Unit
+    private val onStartForeground: () -> Unit,
+    private val audioTranscoder: AudioTranscoder = AudioTranscoder()
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
@@ -193,8 +195,10 @@ class CacheEngine(
         runningJobs.remove(bvid)
         scope.launch {
             val existing = db.videoDao().getVideo(bvid) ?: return@launch
-            val hasPlayableLocalVideo = existing.videoFilePath.isNotBlank() && File(existing.videoFilePath).exists()
-            if (existing.status != CacheStatus.COMPLETED.name && !hasPlayableLocalVideo) {
+            val hasPlayableLocalMedia =
+                (existing.videoFilePath.isNotBlank() && File(existing.videoFilePath).exists()) ||
+                    (existing.audioFilePath.isNotBlank() && File(existing.audioFilePath).exists())
+            if (existing.status != CacheStatus.COMPLETED.name && !hasPlayableLocalMedia) {
                 db.videoDao().updateProgress(bvid, CacheStatus.PAUSED.name, existing.progress, "已暂停缓存")
             }
             _activeTasks.update { it - bvid }
@@ -216,6 +220,8 @@ class CacheEngine(
     fun incrementalUpdateComments(bvid: String, settings: AppSettings) {
         val opts = CacheRequestOptions(
             bvid = bvid,
+            audioOnly = false,
+            cacheComments = true,
             commentMode = settings.defaultCommentMode,
             maxMainComments = settings.defaultMaxComments,
             cacheSubReplies = settings.cacheSubReplies,
@@ -384,20 +390,157 @@ class CacheEngine(
                     listOf(remoteInfo.pages.firstOrNull()?.cid ?: remoteInfo.cid)
                 }
                 val totalPages = targetCids.size.coerceAtLeast(1)
-                var primaryVideoPath = initialEntity.videoFilePath
+                var primaryVideoPath = if (options.audioOnly) "" else initialEntity.videoFilePath
                 var primaryAudioPath = initialEntity.audioFilePath
-                var primaryDanmakuPath = initialEntity.danmakuFilePath
+                var primaryDanmakuPath = if (options.audioOnly) "" else initialEntity.danmakuFilePath
                 var primaryQualityDesc = initialEntity.qualityDesc
 
                 for ((index, cid) in targetCids.withIndex()) {
                     val pageObj = remoteInfo.pages.firstOrNull { it.cid == cid }
                     val pageLabel = if (totalPages > 1) "P${pageObj?.page ?: (index + 1)} " else ""
-                    val baseProgress = 0.05f + (index.toFloat() / totalPages) * 0.45f
-                    val sliceSpan = 0.45f / totalPages
+                    val mediaProgressSpan = when {
+                        options.audioOnly -> 0.90f
+                        options.cacheComments -> 0.45f
+                        else -> 0.90f
+                    }
+                    val baseProgress = 0.05f + (index.toFloat() / totalPages) * mediaProgressSpan
+                    val sliceSpan = mediaProgressSpan / totalPages
 
                     updateLiveState(bvid, videoTitle, CacheStatus.DOWNLOADING_VIDEO, baseProgress, "${pageLabel}获取播放地址...")
                     val playInfo = api.getPlayUrl(bvid, cid, options.quality)
                     val cidDir = mediaCache.getVideoDir(bvid, cid)
+
+                    if (options.audioOnly) {
+                        val targetFormat = options.audioOutputFormat
+                        val targetAudioFile = File(cidDir, AudioFormatPlanner.resolveCacheFileName(targetFormat))
+                        val audioQualityDesc = AudioFormatPlanner.resolveQualityDesc(targetFormat)
+                        val needConvert = targetFormat != AudioOutputFormat.ORIGINAL
+                        val dlSpan = if (needConvert) sliceSpan * 0.55f else sliceSpan * 0.95f
+                        val convBase = baseProgress + dlSpan
+                        val convSpan = sliceSpan * 0.40f
+
+                        if (playInfo.isDash && !playInfo.audioUrl.isNullOrBlank()) {
+                            val rawAudioFile = if (needConvert) {
+                                File(cidDir, "audio_raw.m4s")
+                            } else {
+                                targetAudioFile
+                            }
+                            try {
+                                rangeDownloader.download(
+                                    primaryUrl = playInfo.audioUrl,
+                                    backupUrls = playInfo.audioBackupUrls,
+                                    targetFile = rawAudioFile,
+                                    referer = "https://www.bilibili.com/video/$bvid"
+                                ) { pct, speed ->
+                                    val totalPct = baseProgress + dlSpan * pct
+                                    val msg = "${pageLabel}缓存音频流 (${(pct * 100).toInt()}%) · ${FormatUtils.formatBytes(speed)}/s"
+                                    updateLiveState(bvid, videoTitle, CacheStatus.DOWNLOADING_VIDEO, totalPct, msg, speed)
+                                    db.videoDao().updateProgress(bvid, CacheStatus.DOWNLOADING_VIDEO.name, totalPct, msg)
+                                }
+                                if (needConvert) {
+                                    val startConvMsg = "${pageLabel}准备转换为 ${targetFormat.shortLabel}..."
+                                    updateLiveState(bvid, videoTitle, CacheStatus.DOWNLOADING_MEDIA, convBase, startConvMsg)
+                                    db.videoDao().updateProgress(bvid, CacheStatus.DOWNLOADING_MEDIA.name, convBase, startConvMsg)
+                                    audioTranscoder.convertAudio(
+                                        sourceFile = rawAudioFile,
+                                        format = targetFormat,
+                                        targetFile = targetAudioFile
+                                    ) { frac, msg ->
+                                        val totalPct = convBase + convSpan * frac
+                                        updateLiveState(bvid, videoTitle, CacheStatus.DOWNLOADING_MEDIA, totalPct, "${pageLabel}$msg")
+                                    }
+                                    rawAudioFile.delete()
+                                }
+                            } catch (t: Throwable) {
+                                if (needConvert) rawAudioFile.delete()
+                                throw t
+                            }
+                        } else if (!playInfo.isDash) {
+                            // Rare fallback: single durl MP4 — download temporarily, extract audio, delete temp video
+                            val tempVideoFile = File(cidDir, "temp_audio_src.mp4")
+                            try {
+                                rangeDownloader.download(
+                                    primaryUrl = playInfo.videoUrl,
+                                    backupUrls = playInfo.videoBackupUrls,
+                                    targetFile = tempVideoFile,
+                                    referer = "https://www.bilibili.com/video/$bvid"
+                                ) { pct, speed ->
+                                    val totalPct = baseProgress + dlSpan * pct
+                                    val msg = "${pageLabel}下载源流以提取音频 (${(pct * 100).toInt()}%) · ${FormatUtils.formatBytes(speed)}/s"
+                                    updateLiveState(bvid, videoTitle, CacheStatus.DOWNLOADING_VIDEO, totalPct, msg, speed)
+                                    db.videoDao().updateProgress(bvid, CacheStatus.DOWNLOADING_VIDEO.name, totalPct, msg)
+                                }
+                                val finalOutFile = if (targetFormat == AudioOutputFormat.ORIGINAL) {
+                                    File(cidDir, "audio.m4a")
+                                } else {
+                                    targetAudioFile
+                                }
+                                if (targetFormat == AudioOutputFormat.ORIGINAL) {
+                                    audioTranscoder.extractAudioLosslesslyToM4a(tempVideoFile, finalOutFile) { frac, msg ->
+                                        val totalPct = convBase + convSpan * frac
+                                        updateLiveState(bvid, videoTitle, CacheStatus.DOWNLOADING_MEDIA, totalPct, "${pageLabel}$msg")
+                                    }
+                                } else {
+                                    audioTranscoder.convertAudio(tempVideoFile, targetFormat, finalOutFile) { frac, msg ->
+                                        val totalPct = convBase + convSpan * frac
+                                        updateLiveState(bvid, videoTitle, CacheStatus.DOWNLOADING_MEDIA, totalPct, "${pageLabel}$msg")
+                                    }
+                                }
+                                if (index == 0) {
+                                    primaryVideoPath = ""
+                                    primaryAudioPath = finalOutFile.absolutePath
+                                    primaryDanmakuPath = ""
+                                    primaryQualityDesc = audioQualityDesc
+                                }
+                                val pageBytes = finalOutFile.length()
+                                db.videoDao().upsertPage(
+                                    CachedPageEntity(
+                                        bvid = bvid,
+                                        cid = cid,
+                                        page = pageObj?.page ?: (index + 1),
+                                        partTitle = pageObj?.partTitle ?: remoteInfo.title,
+                                        durationSec = pageObj?.durationSec ?: remoteInfo.durationSec,
+                                        videoFilePath = "",
+                                        audioFilePath = finalOutFile.absolutePath,
+                                        danmakuFilePath = "",
+                                        qualityDesc = audioQualityDesc,
+                                        sizeBytes = pageBytes,
+                                        status = CacheStatus.COMPLETED.name,
+                                        progress = 1f
+                                    )
+                                )
+                                continue
+                            } finally {
+                                tempVideoFile.delete()
+                            }
+                        } else {
+                            throw IOException("该视频没有独立音轨，无法仅缓存音频")
+                        }
+
+                        db.videoDao().upsertPage(
+                            CachedPageEntity(
+                                bvid = bvid,
+                                cid = cid,
+                                page = pageObj?.page ?: (index + 1),
+                                partTitle = pageObj?.partTitle ?: remoteInfo.title,
+                                durationSec = pageObj?.durationSec ?: remoteInfo.durationSec,
+                                videoFilePath = "",
+                                audioFilePath = targetAudioFile.absolutePath,
+                                danmakuFilePath = "",
+                                qualityDesc = audioQualityDesc,
+                                sizeBytes = targetAudioFile.length(),
+                                status = CacheStatus.COMPLETED.name,
+                                progress = 1f
+                            )
+                        )
+                        if (index == 0) {
+                            primaryVideoPath = ""
+                            primaryAudioPath = targetAudioFile.absolutePath
+                            primaryDanmakuPath = ""
+                            primaryQualityDesc = audioQualityDesc
+                        }
+                        continue
+                    }
 
                     val videoFile = File(cidDir, if (playInfo.isDash) "video.m4s" else "video.mp4")
                     val audioFile = if (playInfo.isDash && !playInfo.audioUrl.isNullOrBlank()) {
@@ -491,31 +634,38 @@ class CacheEngine(
             }
 
             // Stage 2 + 3 (Pipelined!): Crawl comments with hot-first sub-replies while 8 background CDN workers cache media
+            val crawlCommentsEnabled = shouldCrawlComments(options)
             val commentStartProgress = if (options.incrementalCommentsOnly) 0.05f else 0.50f
             val commentEndProgress = if (options.incrementalCommentsOnly) 0.85f else 0.90f
             val mediaEndProgress = 0.99f
 
-            val commentWarn = crawlCommentsWithPipelinedMedia(
-                bvid = bvid,
-                oid = remoteInfo.aid,
-                upMid = remoteInfo.ownerMid,
-                videoTitle = videoTitle,
-                options = options,
-                ownerJob = ownerJob,
-                commentStartProgress = commentStartProgress,
-                commentEndProgress = commentEndProgress,
-                mediaEndProgress = mediaEndProgress,
-                preserveCompletedDbStatus = false
-            )
+            val commentWarn = if (crawlCommentsEnabled) {
+                crawlCommentsWithPipelinedMedia(
+                    bvid = bvid,
+                    oid = remoteInfo.aid,
+                    upMid = remoteInfo.ownerMid,
+                    videoTitle = videoTitle,
+                    options = options,
+                    ownerJob = ownerJob,
+                    commentStartProgress = commentStartProgress,
+                    commentEndProgress = commentEndProgress,
+                    mediaEndProgress = mediaEndProgress,
+                    preserveCompletedDbStatus = false
+                )
+            } else {
+                null
+            }
 
             val totalCachedComments = db.commentDao().countForOid(remoteInfo.aid)
             val finalSize = mediaCache.calculateDirectorySize(File(mediaCache.videosDir, bvid))
             val latestVideo = db.videoDao().getVideo(bvid) ?: initialEntity
-            val doneMessage = if (commentWarn != null) {
-                "缓存完成 · 共 $totalCachedComments 条评论 ($commentWarn)"
-            } else {
-                "缓存完成 · 共 $totalCachedComments 条评论"
-            }
+            val doneMessage = formatCacheDoneMessage(
+                crawlCommentsEnabled = crawlCommentsEnabled,
+                totalCachedComments = totalCachedComments,
+                commentWarn = commentWarn,
+                audioOnly = options.audioOnly,
+                audioOutputFormat = options.audioOutputFormat
+            )
 
             db.videoDao().upsertVideo(
                 latestVideo.copy(
@@ -1794,6 +1944,27 @@ class CacheEngine(
             if (rootRcount <= 0 || cachedSubCount >= rootRcount) return false
             if (cachedSubCount <= 3) return true
             return (rootRcount - cachedSubCount) >= 5 && cachedSubCount < (rootRcount * 85) / 100
+        }
+
+        internal fun shouldCrawlComments(options: CacheRequestOptions): Boolean {
+            return !options.audioOnly && (options.cacheComments || options.incrementalCommentsOnly)
+        }
+
+        internal fun formatCacheDoneMessage(
+            crawlCommentsEnabled: Boolean,
+            totalCachedComments: Int,
+            commentWarn: String?,
+            audioOnly: Boolean = false,
+            audioOutputFormat: AudioOutputFormat = AudioOutputFormat.ORIGINAL
+        ): String {
+            return when {
+                audioOnly && totalCachedComments == 0 -> "音频缓存完成 · ${audioOutputFormat.shortLabel}"
+                audioOnly -> "音频缓存完成 · ${audioOutputFormat.shortLabel}（已保留 $totalCachedComments 条历史评论）"
+                !crawlCommentsEnabled && totalCachedComments == 0 -> "缓存完成（未缓存评论）"
+                !crawlCommentsEnabled -> "缓存完成（已保留 $totalCachedComments 条历史评论）"
+                commentWarn != null -> "缓存完成 · 共 $totalCachedComments 条评论 ($commentWarn)"
+                else -> "缓存完成 · 共 $totalCachedComments 条评论"
+            }
         }
 
         internal fun isRiskControlCode(code: Int): Boolean {

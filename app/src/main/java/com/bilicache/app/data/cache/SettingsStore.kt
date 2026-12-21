@@ -1,6 +1,7 @@
 package com.bilicache.app.data.cache
 
 import android.content.Context
+import com.bilicache.app.data.model.AudioOutputFormat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -101,7 +102,10 @@ data class DanmakuConfig(
 data class AppSettings(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val defaultQuality: Int = 80,
-    val defaultMaxComments: Int = 1000,
+    val defaultAudioOnly: Boolean = false,
+    val defaultAudioOutputFormat: AudioOutputFormat = AudioOutputFormat.ORIGINAL,
+    val cacheComments: Boolean = true,
+    val defaultMaxComments: Int = 100,
     val defaultCommentMode: Int = 3, // 3 = hot, 2 = latest
     val cacheSubReplies: Boolean = true,
     val cacheCommentImages: Boolean = true,
@@ -150,10 +154,16 @@ class SettingsStore(context: Context) {
         } else {
             PlaybackEndBehavior.PAUSE
         }
+        val audioFormatStr = prefs.getString("defaultAudioOutputFormat", AudioOutputFormat.ORIGINAL.name)
+            ?: AudioOutputFormat.ORIGINAL.name
         return AppSettings(
             themeMode = runCatching { ThemeMode.valueOf(themeStr) }.getOrDefault(ThemeMode.SYSTEM),
             defaultQuality = prefs.getInt("defaultQuality", 80),
-            defaultMaxComments = prefs.getInt("defaultMaxComments", 1000),
+            defaultAudioOnly = prefs.getBoolean("defaultAudioOnly", false),
+            defaultAudioOutputFormat = runCatching { AudioOutputFormat.valueOf(audioFormatStr) }
+                .getOrDefault(AudioOutputFormat.ORIGINAL),
+            cacheComments = prefs.getBoolean("cacheComments", true),
+            defaultMaxComments = prefs.getInt("defaultMaxComments", 100).coerceAtLeast(0),
             defaultCommentMode = prefs.getInt("defaultCommentMode", 3),
             cacheSubReplies = prefs.getBoolean("cacheSubReplies", true),
             cacheCommentImages = prefs.getBoolean("cacheCommentImages", true),
@@ -175,6 +185,9 @@ class SettingsStore(context: Context) {
         prefs.edit()
             .putString("themeMode", next.themeMode.name)
             .putInt("defaultQuality", next.defaultQuality)
+            .putBoolean("defaultAudioOnly", next.defaultAudioOnly)
+            .putString("defaultAudioOutputFormat", next.defaultAudioOutputFormat.name)
+            .putBoolean("cacheComments", next.cacheComments)
             .putInt("defaultMaxComments", next.defaultMaxComments)
             .putInt("defaultCommentMode", next.defaultCommentMode)
             .putBoolean("cacheSubReplies", next.cacheSubReplies)

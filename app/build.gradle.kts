@@ -25,8 +25,8 @@ android {
         applicationId = "com.bilicache.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 26
-        versionName = "1.0.25"
+        versionCode = 27
+        versionName = "1.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -130,6 +130,9 @@ dependencies {
 
     // QR code generation for Bilibili QR login
     implementation("com.google.zxing:core:3.5.3")
+
+    // Pure-Java LAME MP3 encoder (no NDK/native .so, 16KB page-size safe)
+    implementation("io.github.raphimc:jump3r:1.0.6")
 
     // Unit testing
     testImplementation("junit:junit:4.13.2")

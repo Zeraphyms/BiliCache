@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
@@ -75,6 +76,7 @@ import com.bilicache.app.data.db.CachedVideoEntity
 import com.bilicache.app.data.model.CacheStatus
 import com.bilicache.app.ui.components.BiliTagPill
 import com.bilicache.app.ui.components.buildThumbRequest
+import com.bilicache.app.ui.components.rememberAudioExportController
 import com.bilicache.app.ui.components.rememberBackupTransferController
 import com.bilicache.app.ui.components.rememberMp4ExportController
 import com.bilicache.app.ui.components.resolveImageModel
@@ -101,6 +103,7 @@ fun LibraryScreen(
     var deleteTarget by remember { mutableStateOf<CachedVideoEntity?>(null) }
     val backupController = rememberBackupTransferController(container)
     val mp4ExportController = rememberMp4ExportController(container)
+    val audioExportController = rememberAudioExportController(container)
 
     val filteredVideos = remember(videos, query, filter, activeTasks) {
         val q = query.trim().lowercase()
@@ -284,6 +287,7 @@ fun LibraryScreen(
                             Toast.makeText(context, "开始增量更新评论区...", Toast.LENGTH_SHORT).show()
                         },
                         onExportMp4 = { mp4ExportController.exportVideo(video) },
+                        onExportAudio = { audioExportController.exportAudio(video) },
                         onExport = { backupController.exportVideo(video.bvid, video.title) },
                         onDelete = { deleteTarget = video }
                     )
@@ -302,7 +306,18 @@ fun LibraryScreen(
         AlertDialog(
             onDismissRequest = { deleteTarget = null },
             title = { Text("删除离线缓存") },
-            text = { Text("确定要删除《${target.title}》的本地视频与 ${target.cachedCommentCount} 条离线评论吗？") },
+            text = {
+                val isAudioOnly = target.videoFilePath.isBlank() && target.audioFilePath.isNotBlank()
+                val msg = when {
+                    isAudioOnly && target.cachedCommentCount == 0 ->
+                        "确定要删除《${target.title}》的本地音频缓存吗？"
+                    isAudioOnly ->
+                        "确定要删除《${target.title}》的本地音频与 ${target.cachedCommentCount} 条离线评论吗？"
+                    else ->
+                        "确定要删除《${target.title}》的本地视频与 ${target.cachedCommentCount} 条离线评论吗？"
+                }
+                Text(msg)
+            },
             confirmButton = {
                 TextButton(onClick = {
                     container.cacheEngine.deleteCache(target.bvid)
@@ -331,6 +346,7 @@ private fun OfflineVideoCard(
     onResume: () -> Unit,
     onUpdateComments: () -> Unit,
     onExportMp4: () -> Unit,
+    onExportAudio: () -> Unit,
     onExport: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -513,11 +529,21 @@ private fun OfflineVideoCard(
                                 leadingIcon = { Icon(Icons.Default.Refresh, null) },
                                 onClick = { menuExpanded = false; onUpdateComments() }
                             )
-                            DropdownMenuItem(
-                                text = { Text("导出合成 MP4 视频") },
-                                leadingIcon = { Icon(Icons.Default.MovieCreation, null, tint = BiliPink) },
-                                onClick = { menuExpanded = false; onExportMp4() }
-                            )
+                            val isAudioOnly = video.videoFilePath.isBlank() && video.audioFilePath.isNotBlank()
+                            if (!isAudioOnly) {
+                                DropdownMenuItem(
+                                    text = { Text("导出合成 MP4 视频") },
+                                    leadingIcon = { Icon(Icons.Default.MovieCreation, null, tint = BiliPink) },
+                                    onClick = { menuExpanded = false; onExportMp4() }
+                                )
+                            }
+                            if (video.audioFilePath.isNotBlank()) {
+                                DropdownMenuItem(
+                                    text = { Text("导出音频文件") },
+                                    leadingIcon = { Icon(Icons.Default.AudioFile, null, tint = BiliPink) },
+                                    onClick = { menuExpanded = false; onExportAudio() }
+                                )
+                            }
                             DropdownMenuItem(
                                 text = { Text("导出离线包 (.bilicache)") },
                                 leadingIcon = { Icon(Icons.Default.IosShare, null) },

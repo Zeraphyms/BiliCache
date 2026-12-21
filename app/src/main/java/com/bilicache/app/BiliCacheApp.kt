@@ -79,6 +79,7 @@ class AppContainer(application: Application) {
     )
 
     val mp4ExportManager = com.bilicache.app.data.cache.Mp4ExportManager(application)
+    val audioTranscoder = com.bilicache.app.data.cache.AudioTranscoder()
 }
 
 class BiliCacheApp : Application(), ImageLoaderFactory {

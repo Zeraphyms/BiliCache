@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bolt
@@ -35,6 +36,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -53,12 +55,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.bilicache.app.data.cache.AppSettings
 import com.bilicache.app.data.cache.MediaCacheManager
+import com.bilicache.app.data.model.AudioOutputFormat
 import com.bilicache.app.data.model.CacheRequestOptions
 import com.bilicache.app.data.model.RemoteVideoInfo
 import com.bilicache.app.data.model.VideoQualityOption
@@ -233,6 +237,95 @@ fun BiliTagPill(
     }
 }
 
+internal val MAIN_COMMENT_LIMIT_PRESETS: List<Pair<Int, String>> = listOf(
+    50 to "前50条",
+    100 to "前100条",
+    300 to "前300条",
+    0 to "全部抓取"
+)
+
+internal val MAIN_COMMENT_LIMIT_PRESET_VALUES: Set<Int> =
+    MAIN_COMMENT_LIMIT_PRESETS.map { it.first }.toSet()
+
+internal fun sanitizeCustomCommentLimitInput(raw: String): String {
+    return raw.filter { it.isDigit() }.take(7)
+}
+
+internal fun parseCustomCommentLimit(raw: String): Int? {
+    val sanitized = sanitizeCustomCommentLimitInput(raw)
+    if (sanitized.isEmpty()) return null
+    return sanitized.toIntOrNull()?.takeIf { it > 0 }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun MainCommentLimitSelector(
+    selectedLimit: Int,
+    isCustomMode: Boolean,
+    customText: String,
+    onSelectPreset: (Int) -> Unit,
+    onSelectCustom: () -> Unit,
+    onCustomTextChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    helperTextWhenEmpty: String = "请输入大于 0 的整数（全部抓取请直接选「全部抓取」）",
+    errorTextWhenInvalid: String = "请输入大于 0 的整数（0 请直接选「全部抓取」）",
+    chipFontSizeSp: Float = 12f
+) {
+    val parsedCustom = parseCustomCommentLimit(customText)
+    val chipFontSize = chipFontSizeSp.sp
+    Column(modifier = modifier.fillMaxWidth()) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            MAIN_COMMENT_LIMIT_PRESETS.forEach { (limit, label) ->
+                FilterChip(
+                    selected = !isCustomMode && selectedLimit == limit,
+                    onClick = { onSelectPreset(limit) },
+                    label = { Text(label, fontSize = chipFontSize) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                        selectedLabelColor = BiliPink
+                    )
+                )
+            }
+            val customLabel = if (isCustomMode && parsedCustom != null) {
+                "自定义 (${parsedCustom}条)"
+            } else {
+                "自定义"
+            }
+            FilterChip(
+                selected = isCustomMode,
+                onClick = onSelectCustom,
+                label = { Text(customLabel, fontSize = chipFontSize) },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                    selectedLabelColor = BiliPink
+                )
+            )
+        }
+        if (isCustomMode) {
+            val isInvalid = customText.isNotEmpty() && parsedCustom == null
+            Spacer(Modifier.height(6.dp))
+            OutlinedTextField(
+                value = customText,
+                onValueChange = { onCustomTextChange(sanitizeCustomCommentLimitInput(it)) },
+                label = { Text("自定义主评论条数", fontSize = 12.sp) },
+                placeholder = { Text("例如：200", fontSize = 12.sp) },
+                singleLine = true,
+                isError = isInvalid,
+                supportingText = {
+                    if (isInvalid) {
+                        Text(errorTextWhenInvalid, fontSize = 11.sp)
+                    } else if (parsedCustom == null) {
+                        Text(helperTextWhenEmpty, fontSize = 11.sp)
+                    }
+                },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun CacheConfigBottomSheet(
@@ -264,8 +357,29 @@ fun CacheConfigBottomSheet(
     var selectedCids by remember {
         mutableStateOf(setOf(videoInfo.pages.firstOrNull()?.cid ?: videoInfo.cid))
     }
+    var audioOnly by remember { mutableStateOf(defaultSettings.defaultAudioOnly) }
+    var audioOutputFormat by remember { mutableStateOf(defaultSettings.defaultAudioOutputFormat) }
+    var cacheComments by remember { mutableStateOf(defaultSettings.cacheComments) }
     var commentMode by remember { mutableIntStateOf(defaultSettings.defaultCommentMode) }
+    val initialIsCustomLimit = remember {
+        defaultSettings.defaultMaxComments !in MAIN_COMMENT_LIMIT_PRESET_VALUES
+    }
     var maxComments by remember { mutableIntStateOf(defaultSettings.defaultMaxComments) }
+    var isCustomLimitMode by remember { mutableStateOf(initialIsCustomLimit) }
+    var customLimitText by remember {
+        mutableStateOf(
+            if (initialIsCustomLimit && defaultSettings.defaultMaxComments > 0) {
+                defaultSettings.defaultMaxComments.toString()
+            } else {
+                ""
+            }
+        )
+    }
+    val effectiveMaxComments = if (isCustomLimitMode) {
+        parseCustomCommentLimit(customLimitText)
+    } else {
+        maxComments
+    }
     var cacheSubReplies by remember { mutableStateOf(defaultSettings.cacheSubReplies) }
     var cacheImages by remember { mutableStateOf(defaultSettings.cacheCommentImages) }
     var cacheAvatarsAndEmotes by remember { mutableStateOf(defaultSettings.cacheAvatarsAndEmotes) }
@@ -434,6 +548,65 @@ fun CacheConfigBottomSheet(
                 }
             }
 
+            // Cache mode selector (Video+Audio vs Audio-Only)
+            Spacer(Modifier.height(14.dp))
+            Text("缓存内容", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = !audioOnly,
+                    onClick = { audioOnly = false },
+                    label = { Text("视频 + 音频", fontSize = 12.sp) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                        selectedLabelColor = BiliPink
+                    )
+                )
+                FilterChip(
+                    selected = audioOnly,
+                    onClick = { audioOnly = true },
+                    label = { Text("仅缓存音频", fontSize = 12.sp) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                        selectedLabelColor = BiliPink
+                    )
+                )
+            }
+
+            if (audioOnly) {
+                Spacer(Modifier.height(10.dp))
+                Text("音频输出格式（默认不改变原格式）", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(6.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    AudioOutputFormat.entries.forEach { fmt ->
+                        FilterChip(
+                            selected = audioOutputFormat == fmt,
+                            onClick = { audioOutputFormat = fmt },
+                            label = { Text(fmt.label, fontSize = 12.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                selectedLabelColor = BiliPink
+                            )
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = when (audioOutputFormat) {
+                        AudioOutputFormat.ORIGINAL -> "仅下载原音频流，不缓存视频画面、弹幕与评论区（导出时自动保存为对应通用扩展名）。"
+                        AudioOutputFormat.M4A -> "仅下载音频并无损封装为通用 .m4a（AAC 源极速零重编码），不缓存视频与评论区。"
+                        AudioOutputFormat.MP3 -> "仅下载音频并转为 MP3（192 kbps，纯 Java LAME 编码），不缓存视频与评论区。"
+                        AudioOutputFormat.FLAC -> "仅下载音频并转为 FLAC 无损压缩（使用系统编码器，耗时略长），不缓存视频与评论区。"
+                        AudioOutputFormat.WAV -> "仅下载音频并转为 WAV 无损 PCM（文件体积较大），不缓存视频与评论区。"
+                    },
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
             // Video quality
             Spacer(Modifier.height(14.dp))
             Text("清晰度选择", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
@@ -457,88 +630,103 @@ fun CacheConfigBottomSheet(
             // Comment section options
             Text("评论区缓存配置", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
             Spacer(Modifier.height(6.dp))
+            OptionSwitchRow("缓存评论区评论", "关闭后仅缓存视频与弹幕（若勾选）", cacheComments) { cacheComments = it }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = commentMode == 3,
-                    onClick = { commentMode = 3 },
-                    label = { Text("按热度抓取（推荐）", fontSize = 12.sp) },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                        selectedLabelColor = BiliPink
-                    )
-                )
-                FilterChip(
-                    selected = commentMode == 2,
-                    onClick = { commentMode = 2 },
-                    label = { Text("按最新时间抓取", fontSize = 12.sp) },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                        selectedLabelColor = BiliPink
-                    )
-                )
-            }
-
-            Spacer(Modifier.height(8.dp))
-            Text("主评论缓存上限（不含楼中楼）", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Spacer(Modifier.height(4.dp))
-            val limitOptions = listOf(300 to "前300条", 1000 to "前1000条", 3000 to "前3000条", 0 to "全部抓取")
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                limitOptions.forEach { (limit, label) ->
+            if (cacheComments) {
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
-                        selected = maxComments == limit,
-                        onClick = { maxComments = limit },
-                        label = { Text(label, fontSize = 12.sp) },
+                        selected = commentMode == 3,
+                        onClick = { commentMode = 3 },
+                        label = { Text("按热度抓取（推荐）", fontSize = 12.sp) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                            selectedLabelColor = BiliPink
+                        )
+                    )
+                    FilterChip(
+                        selected = commentMode == 2,
+                        onClick = { commentMode = 2 },
+                        label = { Text("按最新时间抓取", fontSize = 12.sp) },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
                             selectedLabelColor = BiliPink
                         )
                     )
                 }
-            }
 
-            Spacer(Modifier.height(8.dp))
-            OptionSwitchRow("缓存全量楼中楼回复", "还原点击查看完整对话", cacheSubReplies) { cacheSubReplies = it }
-            OptionSwitchRow("离线缓存评论配图", "断网可看原图九宫格", cacheImages) { cacheImages = it }
-            OptionSwitchRow("离线缓存头像与动静表情包", "表情包全量缓存，大评论区可限制路人头像提速", cacheAvatarsAndEmotes) { cacheAvatarsAndEmotes = it }
-            if (cacheAvatarsAndEmotes) {
-                val avatarModes = listOf(
-                    500 to "热评前500头像(省流提速)",
-                    0 to "全部头像",
-                    -1 to "仅表情(不存头像)"
+                Spacer(Modifier.height(8.dp))
+                Text("主评论缓存上限（不含楼中楼）", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(4.dp))
+                MainCommentLimitSelector(
+                    selectedLimit = maxComments,
+                    isCustomMode = isCustomLimitMode,
+                    customText = customLimitText,
+                    onSelectPreset = { limit ->
+                        isCustomLimitMode = false
+                        maxComments = limit
+                    },
+                    onSelectCustom = {
+                        isCustomLimitMode = true
+                    },
+                    onCustomTextChange = { text ->
+                        customLimitText = text
+                    }
                 )
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    avatarModes.forEach { (limit, label) ->
-                        FilterChip(
-                            selected = hotAvatarLimit == limit,
-                            onClick = { hotAvatarLimit = limit },
-                            label = { Text(label, fontSize = 11.sp) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                selectedLabelColor = BiliPink
+
+                Spacer(Modifier.height(8.dp))
+                OptionSwitchRow("缓存全量楼中楼回复", "还原点击查看完整对话", cacheSubReplies) { cacheSubReplies = it }
+                OptionSwitchRow("离线缓存评论配图", "断网可看原图九宫格", cacheImages) { cacheImages = it }
+                OptionSwitchRow("离线缓存头像与动静表情包", "表情包全量缓存，大评论区可限制路人头像提速", cacheAvatarsAndEmotes) { cacheAvatarsAndEmotes = it }
+                if (cacheAvatarsAndEmotes) {
+                    val avatarModes = listOf(
+                        500 to "热评前500头像(省流提速)",
+                        0 to "全部头像",
+                        -1 to "仅表情(不存头像)"
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        avatarModes.forEach { (limit, label) ->
+                            FilterChip(
+                                selected = hotAvatarLimit == limit,
+                                onClick = { hotAvatarLimit = limit },
+                                label = { Text(label, fontSize = 11.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    selectedLabelColor = BiliPink
+                                )
                             )
-                        )
+                        }
                     }
                 }
+                OptionSwitchRow("安全防风控限速", "抓取大评论区更稳妥", safeThrottle) { safeThrottle = it }
             }
             OptionSwitchRow("同时缓存视频弹幕", "播放时可自由开关弹幕", cacheDanmaku) { cacheDanmaku = it }
-            OptionSwitchRow("安全防风控限速", "抓取大评论区更稳妥", safeThrottle) { safeThrottle = it }
+            }
 
             Spacer(Modifier.height(14.dp))
             Button(
+                enabled = audioOnly || !cacheComments || effectiveMaxComments != null,
                 onClick = {
+                    val resolvedMaxComments = if (!audioOnly && cacheComments) {
+                        effectiveMaxComments ?: return@Button
+                    } else {
+                        maxComments.coerceAtLeast(0)
+                    }
                     onConfirmCache(
                         CacheRequestOptions(
                             bvid = videoInfo.bvid,
                             quality = selectedQuality,
                             selectedCids = videoInfo.pages.map { it.cid }.filter { it in selectedCids },
+                            audioOnly = audioOnly,
+                            audioOutputFormat = audioOutputFormat,
+                            cacheComments = !audioOnly && cacheComments,
                             commentMode = commentMode,
-                            maxMainComments = maxComments,
+                            maxMainComments = resolvedMaxComments,
                             cacheSubReplies = cacheSubReplies,
                             cacheCommentImages = cacheImages,
                             cacheAvatarsAndEmotes = cacheAvatarsAndEmotes,
                             hotAvatarLimit = hotAvatarLimit,
-                            cacheDanmaku = cacheDanmaku,
+                            cacheDanmaku = !audioOnly && cacheDanmaku,
                             safeThrottle = safeThrottle
                         )
                     )
@@ -549,7 +737,16 @@ fun CacheConfigBottomSheet(
                 shape = RoundedCornerShape(23.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = BiliPink)
             ) {
-                Text("开始缓存视频与评论区", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Text(
+                    when {
+                        audioOnly -> "开始仅缓存音频"
+                        cacheComments -> "开始缓存视频与评论区"
+                        else -> "开始缓存视频"
+                    },
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp
+                )
             }
         }
     }

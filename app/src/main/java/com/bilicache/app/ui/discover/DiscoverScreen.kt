@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -35,6 +36,7 @@ import androidx.compose.material.icons.outlined.Subtitles
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -136,12 +138,24 @@ fun DiscoverScreen(
         }
     }
 
-    Column(
+    fun pasteFromClipboard() {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+        if (clip.isBlank()) {
+            Toast.makeText(context, "剪贴板为空", Toast.LENGTH_SHORT).show()
+        } else {
+            inputText = clip
+            submitInput(clip)
+        }
+    }
+
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding()
     ) {
+        Column(modifier = Modifier.fillMaxSize()) {
         // Bilibili-style top search bar
         Row(
             modifier = Modifier
@@ -188,39 +202,6 @@ fun DiscoverScreen(
             )
         }
 
-        // Quick 1-tap clipboard paste strip
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.primaryContainer,
-                modifier = Modifier.clickable {
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
-                    if (clip.isBlank()) {
-                        Toast.makeText(context, "剪贴板为空", Toast.LENGTH_SHORT).show()
-                    } else {
-                        inputText = clip
-                        submitInput(clip)
-                    }
-                }
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(Icons.Default.ContentPaste, contentDescription = null, tint = BiliPink, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text("一键粘贴剪贴板并解析缓存", color = BiliPink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                }
-            }
-        }
-
-        Spacer(Modifier.height(6.dp))
         HorizontalDivider(thickness = 0.6.dp)
 
         // Loading / Error / Results / Guide
@@ -274,7 +255,7 @@ fun DiscoverScreen(
             else -> {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(vertical = 8.dp)
+                    contentPadding = PaddingValues(top = 8.dp, bottom = 88.dp)
                 ) {
                     items(searchResults, key = { it.bvid }, contentType = { "search_card" }) { item ->
                         SearchResultRow(
@@ -308,6 +289,24 @@ fun DiscoverScreen(
                     }
                 }
             }
+        }
+        }
+
+        FloatingActionButton(
+            onClick = { pasteFromClipboard() },
+            shape = CircleShape,
+            containerColor = MaterialTheme.colorScheme.primaryContainer,
+            contentColor = BiliPink,
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 18.dp, bottom = 18.dp)
+                .size(56.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.ContentPaste,
+                contentDescription = "一键粘贴剪贴板并解析缓存",
+                modifier = Modifier.size(24.dp)
+            )
         }
     }
 }

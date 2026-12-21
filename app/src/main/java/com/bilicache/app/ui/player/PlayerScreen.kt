@@ -195,7 +195,11 @@ fun PlayerScreen(
     val allLibraryVideos by container.database.videoDao().observeAllVideos().collectAsState(initial = emptyList())
     val livePlayableBvids = remember(allLibraryVideos) {
         allLibraryVideos
-            .filter { it.status == CacheStatus.COMPLETED.name || it.videoFilePath.isNotBlank() }
+            .filter {
+                it.status == CacheStatus.COMPLETED.name ||
+                    it.videoFilePath.isNotBlank() ||
+                    it.audioFilePath.isNotBlank()
+            }
             .map { it.bvid }
     }
     var playableBvids by remember(bvid) { mutableStateOf<List<String>>(emptyList()) }
@@ -253,8 +257,9 @@ fun PlayerScreen(
         if (!validCurrent) {
             val savedCid = videoObjRaw?.lastPlayedCid ?: 0L
             currentCid = when {
-                savedCid > 0L && pages.any { it.cid == savedCid && it.videoFilePath.isNotBlank() } -> savedCid
-                pages.any { it.videoFilePath.isNotBlank() } -> pages.first { it.videoFilePath.isNotBlank() }.cid
+                savedCid > 0L && pages.any { it.cid == savedCid && (it.videoFilePath.isNotBlank() || it.audioFilePath.isNotBlank()) } -> savedCid
+                pages.any { it.videoFilePath.isNotBlank() || it.audioFilePath.isNotBlank() } ->
+                    pages.first { it.videoFilePath.isNotBlank() || it.audioFilePath.isNotBlank() }.cid
                 else -> videoObjRaw?.cid ?: 0L
             }
         }
@@ -293,22 +298,27 @@ fun PlayerScreen(
         }
     }
 
-    // Prepare local DASH (MergingMediaSource) or single MP4 media source
+    // Prepare local DASH (MergingMediaSource), single MP4, or standalone audio-only media source
     var restoredInitialPos by remember(activeBvid) { mutableStateOf(false) }
     LaunchedEffect(activeVideoPath, activeAudioPath, activeBvid, videoMatchesActive) {
-        if (!videoMatchesActive || activeVideoPath.isBlank() || !File(activeVideoPath).exists()) return@LaunchedEffect
+        if (!videoMatchesActive) return@LaunchedEffect
+        val hasVideo = activeVideoPath.isNotBlank() && File(activeVideoPath).exists()
+        val hasAudio = activeAudioPath.isNotBlank() && File(activeAudioPath).exists()
+        if (!hasVideo && !hasAudio) return@LaunchedEffect
         val dataSourceFactory = DefaultDataSource.Factory(context)
-        val videoUri = Uri.fromFile(File(activeVideoPath))
-        val videoSource = ProgressiveMediaSource.Factory(dataSourceFactory)
-            .createMediaSource(MediaItem.fromUri(videoUri))
 
-        val finalSource = if (activeAudioPath.isNotBlank() && File(activeAudioPath).exists()) {
-            val audioUri = Uri.fromFile(File(activeAudioPath))
-            val audioSource = ProgressiveMediaSource.Factory(dataSourceFactory)
-                .createMediaSource(MediaItem.fromUri(audioUri))
-            MergingMediaSource(videoSource, audioSource)
-        } else {
-            videoSource
+        val finalSource = when {
+            hasVideo && hasAudio -> {
+                val videoSource = ProgressiveMediaSource.Factory(dataSourceFactory)
+                    .createMediaSource(MediaItem.fromUri(Uri.fromFile(File(activeVideoPath))))
+                val audioSource = ProgressiveMediaSource.Factory(dataSourceFactory)
+                    .createMediaSource(MediaItem.fromUri(Uri.fromFile(File(activeAudioPath))))
+                MergingMediaSource(videoSource, audioSource)
+            }
+            hasVideo -> ProgressiveMediaSource.Factory(dataSourceFactory)
+                .createMediaSource(MediaItem.fromUri(Uri.fromFile(File(activeVideoPath))))
+            else -> ProgressiveMediaSource.Factory(dataSourceFactory)
+                .createMediaSource(MediaItem.fromUri(Uri.fromFile(File(activeAudioPath))))
         }
 
         exoPlayer.setMediaSource(finalSource)
@@ -749,14 +759,21 @@ fun PlayerScreen(
                             modifier = Modifier.fillMaxSize()
                         )
                     }
+                    val isAudioOnlyPlaying = activeVideoPath.isBlank() &&
+                        activeAudioPath.isNotBlank() &&
+                        File(activeAudioPath).exists()
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(Color.Black.copy(alpha = 0.55f)),
+                            .background(Color.Black.copy(alpha = if (isAudioOnlyPlaying) 0.42f else 0.55f)),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = videoObj?.statusMessage ?: "正在加载离线视频...",
+                            text = if (isAudioOnlyPlaying) {
+                                videoObj?.qualityDesc?.takeIf { it.isNotBlank() } ?: "仅音频播放"
+                            } else {
+                                videoObj?.statusMessage ?: "正在加载离线视频..."
+                            },
                             color = Color.White,
                             fontSize = 13.sp
                         )
