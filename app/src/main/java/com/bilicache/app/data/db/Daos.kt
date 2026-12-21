@@ -57,6 +57,9 @@ interface VideoDao {
     @Query("DELETE FROM cached_videos WHERE bvid = :bvid")
     suspend fun deleteVideo(bvid: String)
 
+    @Query("UPDATE cached_videos SET ownerFaceLocalPath = '' WHERE ownerFaceUrl IN (:urls)")
+    suspend fun clearOwnerFaceLocalPaths(urls: List<String>)
+
     @Query("SELECT * FROM cached_pages WHERE bvid = :bvid ORDER BY page ASC")
     fun observePages(bvid: String): Flow<List<CachedPageEntity>>
 
@@ -165,6 +168,12 @@ interface CommentDao {
     @Query("UPDATE cached_comments SET pendantLocalPath = :localPath WHERE pendantUrl = :url")
     suspend fun updatePendantLocalPath(url: String, localPath: String)
 
+    @Query("UPDATE cached_comments SET avatarLocalPath = '' WHERE avatarUrl IN (:urls)")
+    suspend fun clearAvatarLocalPaths(urls: List<String>)
+
+    @Query("UPDATE cached_comments SET pendantLocalPath = '' WHERE pendantUrl IN (:urls)")
+    suspend fun clearPendantLocalPaths(urls: List<String>)
+
     @Query("DELETE FROM cached_comments WHERE oid = :oid")
     suspend fun deleteForOid(oid: Long)
 }
@@ -191,4 +200,7 @@ interface MediaAssetDao {
 
     @Query("DELETE FROM media_assets")
     suspend fun deleteAll()
+
+    @Query("DELETE FROM media_assets WHERE assetType IN (:assetTypes)")
+    suspend fun deleteByAssetTypes(assetTypes: List<String>)
 }

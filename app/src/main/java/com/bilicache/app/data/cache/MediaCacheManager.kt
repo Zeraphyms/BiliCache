@@ -26,10 +26,18 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
+data class MediaStorageBreakdown(
+    val avatarsAndEmotesBytes: Long,
+    val picturesBytes: Long,
+    val videoCoversBytes: Long
+)
+
 class MediaCacheManager(
     context: Context,
     private val httpClient: OkHttpClient,
-    private val mediaAssetDao: MediaAssetDao
+    private val mediaAssetDao: MediaAssetDao,
+    private val videoDao: com.bilicache.app.data.db.VideoDao,
+    private val commentDao: com.bilicache.app.data.db.CommentDao
 ) {
     /** Shares underlying connection pool & dispatcher, with tighter timeouts so dead CDN images never stall workers for 60s+. */
     private val mediaHttpClient: OkHttpClient = httpClient.newBuilder()
@@ -52,6 +60,8 @@ class MediaCacheManager(
     companion object {
         private const val MISS_SENTINEL = ""
         private const val DB_BATCH_FLUSH_SIZE = 80
+        private val AVATAR_EMOTE_TYPES = setOf("AVATAR", "PENDANT", "EMOTE")
+        private val PICTURE_TYPES = setOf("PICTURE")
 
         fun sha256Prefix(input: String): String {
             val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
@@ -258,6 +268,57 @@ class MediaCacheManager(
     fun calculateDirectorySize(dir: File): Long {
         if (!dir.exists()) return 0L
         return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+    }
+
+    suspend fun calculateMediaStorageBreakdown(): MediaStorageBreakdown = withContext(Dispatchers.IO) {
+        var avatarsAndEmotesBytes = 0L
+        var picturesBytes = 0L
+        var videoCoversBytes = 0L
+        mediaAssetDao.getAll().forEach { asset ->
+            val file = File(asset.localPath)
+            val size = if (file.isFile) file.length() else 0L
+            when (asset.assetType) {
+                in AVATAR_EMOTE_TYPES -> avatarsAndEmotesBytes += size
+                "COVER" -> videoCoversBytes += size
+                else -> picturesBytes += size
+            }
+        }
+        MediaStorageBreakdown(
+            avatarsAndEmotesBytes = avatarsAndEmotesBytes,
+            picturesBytes = picturesBytes,
+            videoCoversBytes = videoCoversBytes
+        )
+    }
+
+    suspend fun clearAvatarAndEmoteAssets() = clearAssetsOfTypes(AVATAR_EMOTE_TYPES)
+
+    suspend fun clearPictureAssets() = clearAssetsOfTypes(PICTURE_TYPES)
+
+    private suspend fun clearAssetsOfTypes(assetTypes: Set<String>) = withContext(Dispatchers.IO) {
+        flushPendingAssets()
+        val allAssets = mediaAssetDao.getAll()
+        val selectedAssets = allAssets.filter { it.assetType in assetTypes }
+        val selectedUrls = selectedAssets.map { it.url }.distinct()
+        if (selectedUrls.isEmpty()) return@withContext
+
+        if ("AVATAR" in assetTypes) {
+            commentDao.clearAvatarLocalPaths(selectedUrls)
+            videoDao.clearOwnerFaceLocalPaths(selectedUrls)
+        }
+        if ("PENDANT" in assetTypes) {
+            commentDao.clearPendantLocalPaths(selectedUrls)
+        }
+        val selectedPaths = selectedAssets.map { it.localPath }.toSet()
+        val pathsStillInUse = allAssets
+            .filterNot { it.assetType in assetTypes }
+            .map { it.localPath }
+            .toSet()
+        (selectedPaths - pathsStillInUse).forEach { path ->
+            File(path).delete()
+        }
+        selectedUrls.forEach(memoryIndex::remove)
+        mediaAssetDao.deleteByAssetTypes(assetTypes.toList())
+        _mediaVersion.value += 1
     }
 
     suspend fun clearAllMediaAssets() = withContext(Dispatchers.IO) {

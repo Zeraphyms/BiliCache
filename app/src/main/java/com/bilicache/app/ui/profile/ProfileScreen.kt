@@ -120,11 +120,12 @@ fun ProfileScreen(container: AppContainer) {
     var showWebLogin by remember { mutableStateOf(false) }
     var showQrLogin by remember { mutableStateOf(false) }
     var showCookieDialog by remember { mutableStateOf(false) }
-    var showClearMediaDialog by remember { mutableStateOf(false) }
+    var mediaClearTarget by remember { mutableStateOf<MediaCacheClearTarget?>(null) }
     var showDanmakuSettingsDialog by remember { mutableStateOf(false) }
 
     var videoStorageBytes by remember { mutableLongStateOf(0L) }
-    var mediaStorageBytes by remember { mutableLongStateOf(0L) }
+    var avatarEmoteStorageBytes by remember { mutableLongStateOf(0L) }
+    var pictureStorageBytes by remember { mutableLongStateOf(0L) }
     var lastCrashLog by remember { mutableStateOf(CrashLogger.readLastCrash(context)) }
     var showCrashDialog by remember { mutableStateOf(false) }
 
@@ -132,8 +133,11 @@ fun ProfileScreen(container: AppContainer) {
         scope.launch {
             loadingUser = true
             withContext(Dispatchers.IO) {
-                videoStorageBytes = container.mediaCacheManager.calculateDirectorySize(container.mediaCacheManager.videosDir)
-                mediaStorageBytes = container.mediaCacheManager.calculateDirectorySize(container.mediaCacheManager.mediaDir)
+                val videoFilesBytes = container.mediaCacheManager.calculateDirectorySize(container.mediaCacheManager.videosDir)
+                val mediaBreakdown = container.mediaCacheManager.calculateMediaStorageBreakdown()
+                videoStorageBytes = videoFilesBytes + mediaBreakdown.videoCoversBytes
+                avatarEmoteStorageBytes = mediaBreakdown.avatarsAndEmotesBytes
+                pictureStorageBytes = mediaBreakdown.picturesBytes
             }
             if (container.cookieStore.isLoggedIn.value) {
                 runCatching { container.apiClient.getNavUserInfo() }
@@ -465,10 +469,9 @@ fun ProfileScreen(container: AppContainer) {
                     Text(FormatUtils.formatBytes(videoStorageBytes), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 }
                 Spacer(Modifier.height(4.dp))
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("头像 / 表情包 / 评论配图缓存", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text(FormatUtils.formatBytes(mediaStorageBytes), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                }
+                StorageUsageRow("头像 / 挂件 / 表情包", avatarEmoteStorageBytes)
+                Spacer(Modifier.height(4.dp))
+                StorageUsageRow("评论配图", pictureStorageBytes)
                 HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                     Button(
@@ -492,40 +495,11 @@ fun ProfileScreen(container: AppContainer) {
                     }
                 }
                 HorizontalDivider(modifier = Modifier.padding(top = 14.dp, bottom = 6.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "清理图片与表情缓存",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = "不影响视频与文字评论，需二次确认",
-                            fontSize = 10.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
-                        )
-                    }
-                    TextButton(
-                        onClick = { showClearMediaDialog = true },
-                        enabled = mediaStorageBytes > 0L
-                    ) {
-                        Icon(
-                            Icons.Default.DeleteSweep,
-                            contentDescription = null,
-                            tint = if (mediaStorageBytes > 0L) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            text = if (mediaStorageBytes > 0L) "清理" else "已空",
-                            color = if (mediaStorageBytes > 0L) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
-                            fontSize = 12.sp
-                        )
-                    }
+                MediaCleanupRow("头像 / 挂件 / 表情包", avatarEmoteStorageBytes) {
+                    mediaClearTarget = MediaCacheClearTarget.AVATARS_AND_EMOTES
+                }
+                MediaCleanupRow("评论配图", pictureStorageBytes) {
+                    mediaClearTarget = MediaCacheClearTarget.PICTURES
                 }
             }
         }
@@ -580,63 +554,24 @@ fun ProfileScreen(container: AppContainer) {
         )
     }
 
-    if (showClearMediaDialog) {
-        var riskAcknowledged by remember { mutableStateOf(false) }
-        AlertDialog(
-            onDismissRequest = { showClearMediaDialog = false },
-            title = { Text("确认清理图片与表情缓存？", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "当前占用 ${FormatUtils.formatBytes(mediaStorageBytes)}。清理后将删除已本地化的头像、挂件、表情包与评论配图（已缓存的视频、弹幕与文字评论不会受影响）。",
-                        fontSize = 13.sp,
-                        lineHeight = 19.sp
-                    )
-                    Text(
-                        text = "注意：若原视频已在 B 站下架或处于离线环境，清理后的评论配图和头像将无法重新加载，建议先点击「导出全部离线数据」留档。",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.error,
-                        lineHeight = 17.sp
-                    )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Checkbox(
-                            checked = riskAcknowledged,
-                            onCheckedChange = { riskAcknowledged = it },
-                            colors = CheckboxDefaults.colors(checkedColor = BiliPink)
-                        )
-                        Text(
-                            text = "我已知晓上述影响，确认清理",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
+    mediaClearTarget?.let { target ->
+        val bytes = when (target) {
+            MediaCacheClearTarget.AVATARS_AND_EMOTES -> avatarEmoteStorageBytes
+            MediaCacheClearTarget.PICTURES -> pictureStorageBytes
+        }
+        ConfirmMediaCacheClearDialog(
+            target = target,
+            currentBytes = bytes,
+            onDismiss = { mediaClearTarget = null },
+            onConfirm = {
+                mediaClearTarget = null
+                scope.launch {
+                    when (target) {
+                        MediaCacheClearTarget.AVATARS_AND_EMOTES -> container.mediaCacheManager.clearAvatarAndEmoteAssets()
+                        MediaCacheClearTarget.PICTURES -> container.mediaCacheManager.clearPictureAssets()
                     }
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = riskAcknowledged,
-                    onClick = {
-                        showClearMediaDialog = false
-                        scope.launch {
-                            container.mediaCacheManager.clearAllMediaAssets()
-                            refreshUserAndStorage()
-                            Toast.makeText(context, "已清理图片与表情缓存", Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                ) {
-                    Text(
-                        text = "确认清理",
-                        color = if (riskAcknowledged) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showClearMediaDialog = false }) {
-                    Text("取消", fontWeight = FontWeight.SemiBold)
+                    refreshUserAndStorage()
+                    Toast.makeText(context, "已清理${target.label}", Toast.LENGTH_SHORT).show()
                 }
             }
         )
@@ -709,6 +644,117 @@ fun ProfileScreen(container: AppContainer) {
             onDismiss = { showCookieDialog = false }
         )
     }
+}
+
+private enum class MediaCacheClearTarget(
+    val label: String,
+    val title: String,
+    val clearDescription: String,
+    val offlineWarning: String
+) {
+    AVATARS_AND_EMOTES(
+        label = "头像 / 挂件 / 表情包缓存",
+        title = "确认清理头像与表情包缓存？",
+        clearDescription = "仅删除已本地化的头像、挂件和表情包。评论配图、视频封面、视频、弹幕及文字评论不会受影响。",
+        offlineWarning = "清理后，若处于离线环境或原图已无法访问，头像、挂件和表情包将无法重新加载。"
+    ),
+    PICTURES(
+        label = "评论配图缓存",
+        title = "确认清理配图缓存？",
+        clearDescription = "仅删除评论配图。已缓存的视频、弹幕、视频封面、文字评论及头像和表情包不会受影响。",
+        offlineWarning = "清理后，若处于离线环境或原图已无法访问，评论配图将无法重新加载。"
+    )
+}
+
+@Composable
+private fun StorageUsageRow(label: String, bytes: Long) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(FormatUtils.formatBytes(bytes), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+private fun MediaCleanupRow(label: String, bytes: Long, onClear: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text("清理$label", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                "不影响其他缓存，需二次确认",
+                fontSize = 10.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
+            )
+        }
+        TextButton(onClick = onClear, enabled = bytes > 0L) {
+            val activeColor = if (bytes > 0L) MaterialTheme.colorScheme.error
+            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+            Icon(Icons.Default.DeleteSweep, contentDescription = null, tint = activeColor, modifier = Modifier.size(15.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(
+                text = if (bytes > 0L) "清理" else "已空",
+                color = activeColor,
+                fontSize = 12.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun ConfirmMediaCacheClearDialog(
+    target: MediaCacheClearTarget,
+    currentBytes: Long,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit
+) {
+    var riskAcknowledged by remember(target) { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(target.title, fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "当前占用 ${FormatUtils.formatBytes(currentBytes)}。${target.clearDescription}",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp
+                )
+                Text(
+                    target.offlineWarning,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.error,
+                    lineHeight = 17.sp
+                )
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Checkbox(
+                        checked = riskAcknowledged,
+                        onCheckedChange = { riskAcknowledged = it },
+                        colors = CheckboxDefaults.colors(checkedColor = BiliPink)
+                    )
+                    Text("我已知晓上述影响，确认清理", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = riskAcknowledged, onClick = onConfirm) {
+                Text(
+                    "确认清理",
+                    color = if (riskAcknowledged) MaterialTheme.colorScheme.error
+                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消", fontWeight = FontWeight.SemiBold) }
+        }
+    )
 }
 
 @Composable

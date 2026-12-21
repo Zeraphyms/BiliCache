@@ -5,8 +5,11 @@ import android.content.Context
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -14,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -56,13 +60,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -73,6 +81,8 @@ import com.bilicache.app.ui.theme.BiliPink
 import com.bilicache.app.util.BiliUrlParser
 import com.bilicache.app.util.FormatUtils
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.math.roundToInt
 
 @Composable
 fun DiscoverScreen(
@@ -149,12 +159,36 @@ fun DiscoverScreen(
         }
     }
 
-    Box(
+    val pasteButtonPrefs = remember(context.applicationContext) {
+        context.applicationContext.getSharedPreferences("discover_ui_prefs", Context.MODE_PRIVATE)
+    }
+    var pasteButtonPosition by remember {
+        if (pasteButtonPrefs.contains("paste_button_x") && pasteButtonPrefs.contains("paste_button_y")) {
+            mutableStateOf<Offset?>(
+                Offset(
+                    pasteButtonPrefs.getFloat("paste_button_x", 1f).coerceIn(0f, 1f),
+                    pasteButtonPrefs.getFloat("paste_button_y", 1f).coerceIn(0f, 1f)
+                )
+            )
+        } else {
+            mutableStateOf<Offset?>(null)
+        }
+    }
+    var pasteButtonDragging by remember { mutableStateOf(false) }
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding()
     ) {
+        val density = androidx.compose.ui.platform.LocalDensity.current
+        val buttonSizePx = with(density) { 56.dp.roundToPx() }
+        val edgeGapPx = with(density) { 18.dp.roundToPx() }
+        val maxButtonX = (constraints.maxWidth - buttonSizePx).coerceAtLeast(0)
+        val maxButtonY = (constraints.maxHeight - buttonSizePx).coerceAtLeast(0)
+        val defaultButtonX = (maxButtonX - edgeGapPx).coerceAtLeast(0)
+        val defaultButtonY = (maxButtonY - edgeGapPx).coerceAtLeast(0)
+
         Column(modifier = Modifier.fillMaxSize()) {
         // Bilibili-style top search bar
         Row(
@@ -295,12 +329,77 @@ fun DiscoverScreen(
         FloatingActionButton(
             onClick = { pasteFromClipboard() },
             shape = CircleShape,
-            containerColor = MaterialTheme.colorScheme.primaryContainer,
-            contentColor = BiliPink,
+            containerColor = if (pasteButtonDragging) BiliPink else MaterialTheme.colorScheme.primaryContainer,
+            contentColor = if (pasteButtonDragging) Color.White else BiliPink,
             modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(end = 18.dp, bottom = 18.dp)
+                .align(Alignment.TopStart)
+                .offset {
+                    IntOffset(
+                        x = (pasteButtonPosition?.x?.times(maxButtonX) ?: defaultButtonX.toFloat()).roundToInt(),
+                        y = (pasteButtonPosition?.y?.times(maxButtonY) ?: defaultButtonY.toFloat()).roundToInt()
+                    )
+                }
                 .size(56.dp)
+                .pointerInput(maxButtonX, maxButtonY) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val releasedBeforeDrag = withTimeoutOrNull(3_000L) {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                    ?: return@withTimeoutOrNull false
+                                if (!change.pressed) return@withTimeoutOrNull false
+                                if ((change.position - down.position).getDistance() > viewConfiguration.touchSlop) {
+                                    return@withTimeoutOrNull false
+                                }
+                            }
+                            @Suppress("UNREACHABLE_CODE")
+                            false
+                        }
+
+                        // A normal tap remains handled by FloatingActionButton. Movement before
+                        // the 3-second hold cancels this gesture without entering drag mode.
+                        if (releasedBeforeDrag != null) return@awaitEachGesture
+
+                        pasteButtonDragging = true
+                        var x = ((pasteButtonPosition?.x?.times(maxButtonX)) ?: defaultButtonX.toFloat())
+                            .coerceIn(0f, maxButtonX.toFloat())
+                        var y = ((pasteButtonPosition?.y?.times(maxButtonY)) ?: defaultButtonY.toFloat())
+                            .coerceIn(0f, maxButtonY.toFloat())
+                        pasteButtonPosition = Offset(
+                            x = if (maxButtonX == 0) 0f else x / maxButtonX,
+                            y = if (maxButtonY == 0) 0f else y / maxButtonY
+                        )
+                        var released = false
+                        try {
+                            while (!released) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) {
+                                    change.consume()
+                                    released = true
+                                } else {
+                                    val delta = change.positionChange()
+                                    x = (x + delta.x).coerceIn(0f, maxButtonX.toFloat())
+                                    y = (y + delta.y).coerceIn(0f, maxButtonY.toFloat())
+                                    pasteButtonPosition = Offset(
+                                        x = if (maxButtonX == 0) 0f else x / maxButtonX,
+                                        y = if (maxButtonY == 0) 0f else y / maxButtonY
+                                    )
+                                    change.consume()
+                                }
+                            }
+                        } finally {
+                            pasteButtonDragging = false
+                        }
+                        if (released) {
+                            pasteButtonPrefs.edit()
+                                .putFloat("paste_button_x", pasteButtonPosition?.x ?: 1f)
+                                .putFloat("paste_button_y", pasteButtonPosition?.y ?: 1f)
+                                .apply()
+                        }
+                    }
+                }
         ) {
             Icon(
                 imageVector = Icons.Default.ContentPaste,

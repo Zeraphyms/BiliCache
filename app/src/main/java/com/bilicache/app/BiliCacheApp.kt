@@ -62,7 +62,9 @@ class AppContainer(application: Application) {
     val mediaCacheManager = MediaCacheManager(
         context = application,
         httpClient = httpClient,
-        mediaAssetDao = database.mediaAssetDao()
+        mediaAssetDao = database.mediaAssetDao(),
+        videoDao = database.videoDao(),
+        commentDao = database.commentDao()
     )
 
     val cacheEngine = CacheEngine(

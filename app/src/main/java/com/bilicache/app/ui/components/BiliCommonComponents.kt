@@ -124,7 +124,7 @@ fun resolveImageModel(
         }
     }
     if (!localPath.isNullOrBlank()) {
-        return File(localPath)
+        File(localPath).takeIf { it.isFile }?.let { return it }
     }
     return remoteUrl?.takeIf { it.isNotBlank() }
 }
