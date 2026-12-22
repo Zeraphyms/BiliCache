@@ -48,6 +48,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.ThumbUp
@@ -267,7 +268,8 @@ fun PortraitGestureLayer(
     onLongPressSpeedStart: () -> Unit,
     onLongPressSpeedEnd: () -> Unit,
     onSwitchNeighbor: (step: Int) -> Unit,
-    onHudUpdate: (String?) -> Unit
+    onHudUpdate: (String?) -> Unit,
+    onTransientHudUpdate: (String) -> Unit
 ) {
     val audioManager = remember(context) { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     val haptic = LocalHapticFeedback.current
@@ -285,6 +287,7 @@ fun PortraitGestureLayer(
     val latestOnSpeedEnd by rememberUpdatedState(onLongPressSpeedEnd)
     val latestOnSwitchNeighbor by rememberUpdatedState(onSwitchNeighbor)
     val latestOnHudUpdate by rememberUpdatedState(onHudUpdate)
+    val latestOnTransientHudUpdate by rememberUpdatedState(onTransientHudUpdate)
     val latestHasPrev by rememberUpdatedState(hasPrevVideo)
     val latestHasNext by rememberUpdatedState(hasNextVideo)
     val latestIsTransforming by rememberUpdatedState(isTransforming)
@@ -330,14 +333,14 @@ fun PortraitGestureLayer(
                             offset.x < w * 0.28f -> {
                                 val next = (cur - 10_000L).coerceAtLeast(0L)
                                 latestOnSeekTo(next)
-                                latestOnHudUpdate("快退 10s · ${FormatUtils.formatDurationMs(next)}")
+                                latestOnTransientHudUpdate("快退 10s · ${FormatUtils.formatDurationMs(next)}")
                             }
                             offset.x > w * 0.72f -> {
                                 val next = (cur + 10_000L).coerceAtMost(dur)
                                 latestOnSeekTo(next)
-                                latestOnHudUpdate("快进 10s · ${FormatUtils.formatDurationMs(next)}")
+                                latestOnTransientHudUpdate("快进 10s · ${FormatUtils.formatDurationMs(next)}")
                             }
-                            else -> latestOnTogglePlay()
+                            else -> Unit
                         }
                     }
                 )
@@ -878,8 +881,11 @@ fun PortraitPlayerOverlay(
             clock = clock,
             isPlaying = isPlaying,
             showPlayToggle = controlsVisible || !isPlaying,
+            showDanmaku = showDanmaku,
+            hasDanmaku = hasDanmaku,
             onTogglePlay = onTogglePlay,
             onSeek = onSeek,
+            onToggleDanmaku = onToggleDanmaku,
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter)
@@ -971,8 +977,11 @@ private fun PortraitThinSeekBar(
     clock: PlaybackClockState,
     isPlaying: Boolean,
     showPlayToggle: Boolean,
+    showDanmaku: Boolean,
+    hasDanmaku: Boolean,
     onTogglePlay: () -> Unit,
     onSeek: (Long) -> Unit,
+    onToggleDanmaku: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var isDragging by remember { mutableStateOf(false) }
@@ -1072,21 +1081,64 @@ private fun PortraitThinSeekBar(
                             .background(if (isDragging) Color.White else BiliPink)
                     )
                 }
-                if (isDragging) {
-                    val thumbSizePx = with(LocalDensity.current) { 14.dp.toPx() }
-                    val thumbOffsetX = ((barWidthPx * displayFraction) - thumbSizePx * 0.5f)
+                run {
+                    val thumbWidthDp = if (isDragging) 22.dp else 16.dp
+                    val thumbHeightDp = if (isDragging) 16.dp else 12.dp
+                    val thumbWidthPx = with(LocalDensity.current) { thumbWidthDp.toPx() }
+                    val thumbOffsetX = ((barWidthPx * displayFraction) - thumbWidthPx * 0.5f)
                         .roundToInt()
-                        .coerceIn(0, (barWidthPx - thumbSizePx.roundToInt()).coerceAtLeast(0))
+                        .coerceIn(0, (barWidthPx - thumbWidthPx.roundToInt()).coerceAtLeast(0))
                     Box(
                         modifier = Modifier
                             .offset { IntOffset(thumbOffsetX, 0) }
-                            .size(14.dp)
-                            .clip(CircleShape)
-                            .background(Color.White)
-                            .border(2.dp, BiliPink, CircleShape)
-                    )
+                            .size(width = thumbWidthDp, height = thumbHeightDp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Tv,
+                            contentDescription = "拖动进度",
+                            tint = if (isDragging) Color.White else BiliPink,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 }
             }
+            if (hasDanmaku) {
+                BiliDanmakuToggle(
+                    enabled = true,
+                    active = showDanmaku,
+                    onClick = onToggleDanmaku
+                )
+            }
         }
+    }
+}
+
+@Composable
+private fun BiliDanmakuToggle(
+    enabled: Boolean,
+    active: Boolean,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(7.dp))
+            .background(if (active) BiliPink.copy(alpha = 0.88f) else Color.White.copy(alpha = 0.18f))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 5.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Icon(
+            imageVector = Icons.Default.Tv,
+            contentDescription = if (active) "关闭弹幕" else "打开弹幕",
+            tint = Color.White.copy(alpha = if (active) 1f else 0.75f),
+            modifier = Modifier.size(15.dp)
+        )
+        Text(
+            text = "弹",
+            color = Color.White,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold
+        )
     }
 }
