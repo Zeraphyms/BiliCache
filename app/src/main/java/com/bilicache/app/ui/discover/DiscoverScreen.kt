@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -181,14 +182,6 @@ fun DiscoverScreen(
             .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding()
     ) {
-        val density = androidx.compose.ui.platform.LocalDensity.current
-        val buttonSizePx = with(density) { 56.dp.roundToPx() }
-        val edgeGapPx = with(density) { 18.dp.roundToPx() }
-        val maxButtonX = (constraints.maxWidth - buttonSizePx).coerceAtLeast(0)
-        val maxButtonY = (constraints.maxHeight - buttonSizePx).coerceAtLeast(0)
-        val defaultButtonX = (maxButtonX - edgeGapPx).coerceAtLeast(0)
-        val defaultButtonY = (maxButtonY - edgeGapPx).coerceAtLeast(0)
-
         Column(modifier = Modifier.fillMaxSize()) {
         // Bilibili-style top search bar
         Row(
@@ -326,6 +319,16 @@ fun DiscoverScreen(
         }
         }
 
+        // Keep the paste action in the visible area as the IME animates in and out.
+        BoxWithConstraints(modifier = Modifier.fillMaxSize().imePadding()) {
+        val density = androidx.compose.ui.platform.LocalDensity.current
+        val buttonSizePx = with(density) { 56.dp.roundToPx() }
+        val edgeGapPx = with(density) { 18.dp.roundToPx() }
+        val maxButtonX = (constraints.maxWidth - buttonSizePx).coerceAtLeast(0)
+        val maxButtonY = (constraints.maxHeight - buttonSizePx).coerceAtLeast(0)
+        val defaultButtonX = (maxButtonX - edgeGapPx).coerceAtLeast(0)
+        val defaultButtonY = (maxButtonY - edgeGapPx).coerceAtLeast(0)
+
         FloatingActionButton(
             onClick = { pasteFromClipboard() },
             shape = CircleShape,
@@ -343,7 +346,7 @@ fun DiscoverScreen(
                 .pointerInput(maxButtonX, maxButtonY) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
-                        val releasedBeforeDrag = withTimeoutOrNull(3_000L) {
+                        val releasedBeforeDrag = withTimeoutOrNull(2_000L) {
                             while (true) {
                                 val event = awaitPointerEvent()
                                 val change = event.changes.firstOrNull { it.id == down.id }
@@ -358,7 +361,7 @@ fun DiscoverScreen(
                         }
 
                         // A normal tap remains handled by FloatingActionButton. Movement before
-                        // the 3-second hold cancels this gesture without entering drag mode.
+                        // the 2-second hold cancels this gesture without entering drag mode.
                         if (releasedBeforeDrag != null) return@awaitEachGesture
 
                         pasteButtonDragging = true
@@ -406,6 +409,7 @@ fun DiscoverScreen(
                 contentDescription = "一键粘贴剪贴板并解析缓存",
                 modifier = Modifier.size(24.dp)
             )
+        }
         }
     }
 }
