@@ -10,7 +10,9 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -374,6 +376,8 @@ fun PlayerScreen(
     var swipeDirection by remember { mutableIntStateOf(0) }
     var swipeProgress by remember { mutableFloatStateOf(0f) }
     var swipeCoverAlpha by remember { mutableFloatStateOf(1f) }
+    var interactiveSwipeOffsetPx by remember { mutableFloatStateOf(0f) }
+    var interactiveSwipeSettling by remember { mutableStateOf(false) }
     var playerHeightPx by remember { mutableIntStateOf(1) }
 
     val isPortraitFull = viewMode == PlayerViewMode.PORTRAIT_FULL
@@ -386,6 +390,12 @@ fun PlayerScreen(
     val latestHasNextVideo by rememberUpdatedState(hasNextVideo)
     val latestSwipeTransitionPhase by rememberUpdatedState(swipeTransitionPhase)
     val latestSwipeTargetBvid by rememberUpdatedState(swipeTargetBvid)
+    val swipeCommitThresholdPx = (playerHeightPx.toFloat() * 0.22f).coerceIn(120f, 280f)
+    val currentSwipeVisualOffsetPx = when (swipeTransitionPhase) {
+        SwipeTransitionPhase.IDLE -> interactiveSwipeOffsetPx
+        SwipeTransitionPhase.ENTERING -> -swipeDirection * playerHeightPx * swipeProgress
+        else -> 0f
+    }
 
     fun updateHud(text: String?) {
         hudGeneration++
@@ -453,10 +463,80 @@ fun PlayerScreen(
         swipeDirection = if (step > 0) 1 else -1
         swipeProgress = 0f
         swipeCoverAlpha = 1f
+        interactiveSwipeOffsetPx = 0f
+        interactiveSwipeSettling = false
         swipeTransitionPhase = SwipeTransitionPhase.ENTERING
         showVerticalComments = false
         portraitMenuExpanded = false
         controlsVisible = true
+    }
+
+    fun settleInteractiveSwipeBack() {
+        val startOffset = interactiveSwipeOffsetPx
+        if (abs(startOffset) < 0.5f) {
+            interactiveSwipeOffsetPx = 0f
+            interactiveSwipeSettling = false
+            swipeTargetBvid = null
+            swipeDirection = 0
+            return
+        }
+        interactiveSwipeSettling = true
+        scope.launch {
+            val animation = Animatable(startOffset)
+            animation.animateTo(
+                targetValue = 0f,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMediumLow
+                )
+            ) {
+                interactiveSwipeOffsetPx = value
+            }
+            interactiveSwipeOffsetPx = 0f
+            interactiveSwipeSettling = false
+            swipeTargetBvid = null
+            swipeDirection = 0
+        }
+    }
+
+    fun updateInteractiveSwipeDrag(totalDragY: Float) {
+        if (swipeTransitionPhase != SwipeTransitionPhase.IDLE || interactiveSwipeSettling) return
+        val height = playerHeightPx.toFloat().coerceAtLeast(1f)
+        val step = if (totalDragY < 0f) +1 else -1
+        val target = PortraitModeHelper.resolveNeighborBvid(playableBvids, activeBvid, step)
+        swipeDirection = step
+        swipeTargetBvid = target
+        // At the ends of the queue, keep the same gesture but add the familiar
+        // edge resistance instead of letting the current page leave the screen.
+        val resistance = if (target == null) 0.28f else 1f
+        interactiveSwipeOffsetPx = (totalDragY * resistance).coerceIn(-height, height)
+    }
+
+    fun finishInteractiveSwipe(totalDragY: Float) {
+        if (swipeTransitionPhase != SwipeTransitionPhase.IDLE || interactiveSwipeSettling) return
+        val step = when {
+            abs(totalDragY) < swipeCommitThresholdPx -> 0
+            totalDragY < 0f -> +1
+            else -> -1
+        }
+        val target = step.takeIf { it != 0 }?.let {
+            PortraitModeHelper.resolveNeighborBvid(playableBvids, activeBvid, it)
+        }
+        if (step != 0 && target != null) {
+            swipeTargetBvid = target
+            swipeDirection = step
+            swipeProgress = (abs(interactiveSwipeOffsetPx) / playerHeightPx.toFloat().coerceAtLeast(1f))
+                .coerceIn(0f, 0.96f)
+            interactiveSwipeOffsetPx = 0f
+            interactiveSwipeSettling = false
+            swipeCoverAlpha = 1f
+            swipeTransitionPhase = SwipeTransitionPhase.ENTERING
+            showVerticalComments = false
+            portraitMenuExpanded = false
+            controlsVisible = true
+        } else {
+            settleInteractiveSwipeBack()
+        }
     }
 
     val latestSwitchNeighbor by rememberUpdatedState<(Int) -> Unit> { step -> switchToNeighborVideo(step) }
@@ -465,7 +545,7 @@ fun PlayerScreen(
         val target = swipeTargetBvid ?: return@LaunchedEffect
         if (swipeTransitionPhase != SwipeTransitionPhase.ENTERING) return@LaunchedEffect
 
-        val animation = Animatable(0f)
+        val animation = Animatable(swipeProgress.coerceIn(0f, 1f))
         animation.animateTo(
             targetValue = 1f,
             animationSpec = tween(durationMillis = 280)
@@ -807,14 +887,16 @@ fun PlayerScreen(
                             scaleY = transformState.scale
                             rotationZ = transformState.effectiveRotationDeg
                             translationX = transformState.offsetX
-                            translationY = transformState.offsetY
-                            if (swipeTransitionPhase == SwipeTransitionPhase.ENTERING) {
-                                translationY += -swipeDirection * playerHeightPx * swipeProgress
-                            }
+                            translationY = transformState.offsetY + currentSwipeVisualOffsetPx
                         }
                 )
             } else {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { translationY = currentSwipeVisualOffsetPx },
+                    contentAlignment = Alignment.Center
+                ) {
                     if (videoObj != null) {
                         val coverModel = remember(videoObj.coverLocalPath, videoObj.coverUrl) {
                             resolveImageModel(videoObj.coverLocalPath, videoObj.coverUrl, container.mediaCacheManager)
@@ -851,15 +933,20 @@ fun PlayerScreen(
             val transitionVideo = swipeTargetBvid?.let { target ->
                 allLibraryVideos.firstOrNull { it.bvid == target }
             }
-            if (swipeTransitionPhase != SwipeTransitionPhase.IDLE) {
+            if (
+                swipeTransitionPhase != SwipeTransitionPhase.IDLE ||
+                (swipeTargetBvid != null && abs(interactiveSwipeOffsetPx) > 0.5f)
+            ) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer {
-                            translationY = if (swipeTransitionPhase == SwipeTransitionPhase.ENTERING) {
-                                swipeDirection * playerHeightPx * (1f - swipeProgress)
-                            } else {
-                                0f
+                            translationY = when (swipeTransitionPhase) {
+                                SwipeTransitionPhase.ENTERING ->
+                                    swipeDirection * playerHeightPx * (1f - swipeProgress)
+                                SwipeTransitionPhase.IDLE ->
+                                    swipeDirection * playerHeightPx + interactiveSwipeOffsetPx
+                                else -> 0f
                             }
                             alpha = if (swipeTransitionPhase == SwipeTransitionPhase.REVEALING) {
                                 swipeCoverAlpha
@@ -905,7 +992,10 @@ fun PlayerScreen(
                 seekRevision = seekRevision,
                 playerPosProvider = { exoPlayer.currentPosition.coerceAtLeast(0L) },
                 visible = showDanmaku,
-                modifier = Modifier.fillMaxSize().clipToBounds()
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clipToBounds()
+                    .graphicsLayer { translationY = currentSwipeVisualOffsetPx }
             )
 
             // Gesture & HUD layers switched cleanly by active PlayerViewMode
@@ -955,7 +1045,9 @@ fun PlayerScreen(
                             clock = clock,
                             hasPrevVideo = hasPrevVideo,
                             hasNextVideo = hasNextVideo,
-                            isTransforming = isTransformingVideo || swipeTransitionPhase != SwipeTransitionPhase.IDLE,
+                            isTransforming = isTransformingVideo ||
+                                swipeTransitionPhase != SwipeTransitionPhase.IDLE ||
+                                interactiveSwipeSettling,
                             onSingleTap = {
                                 togglePlayback()
                                 controlsVisible = true
@@ -968,7 +1060,9 @@ fun PlayerScreen(
                             },
                             onLongPressSpeedStart = startLongPress2x,
                             onLongPressSpeedEnd = endLongPress2x,
-                            onSwitchNeighbor = { step -> switchToNeighborVideo(step) },
+                            onVerticalSwipeDrag = { totalDragY -> updateInteractiveSwipeDrag(totalDragY) },
+                            onVerticalSwipeRelease = { totalDragY -> finishInteractiveSwipe(totalDragY) },
+                            onVerticalSwipeCancel = { settleInteractiveSwipeBack() },
                             onHudUpdate = { updateHud(it) },
                             onTransientHudUpdate = { showTransientHud(it) }
                         )
@@ -977,58 +1071,64 @@ fun PlayerScreen(
                     val ownerAvatarModel = remember(videoObj?.ownerFaceLocalPath, videoObj?.ownerFaceUrl) {
                         resolveImageModel(videoObj?.ownerFaceLocalPath, videoObj?.ownerFaceUrl, container.mediaCacheManager)
                     }
-                    PortraitPlayerOverlay(
-                        video = videoObj,
-                        ownerAvatarModel = ownerAvatarModel,
-                        qualityBadge = activePage?.qualityDesc?.ifBlank { videoObj?.qualityDesc.orEmpty() }
-                            ?: videoObj?.qualityDesc.orEmpty(),
-                        totalCachedComments = totalCachedComments,
-                        queueLabel = queueLabel,
-                        isPlaying = isPlaying,
-                        isLongPress2x = isLongPress2x,
-                        controlsVisible = controlsVisible,
-                        menuExpanded = portraitMenuExpanded,
-                        onMenuExpandedChange = { portraitMenuExpanded = it },
-                        clock = clock,
-                        playbackSpeed = playbackSpeed,
-                        playbackEndBehavior = settings.playbackEndBehavior,
-                        actionBarStyle = settings.portraitActionBarStyle,
-                        showDanmaku = showDanmaku,
-                        hasDanmaku = rawDanmakus.isNotEmpty(),
-                        onExitToStandard = {
-                            portraitMenuExpanded = false
-                            showVerticalComments = false
-                            viewMode = PlayerViewMode.STANDARD
-                            controlsVisible = true
-                        },
-                        onSwitchToLandscape = {
-                            portraitMenuExpanded = false
-                            showVerticalComments = false
-                            viewMode = PlayerViewMode.LANDSCAPE_FULL
-                            controlsVisible = true
-                        },
-                        onSelectEndBehavior = selectEndBehavior,
-                        onActionBarStyleChange = { style ->
-                            container.settingsStore.update { it.copy(portraitActionBarStyle = style) }
-                        },
-                        onTogglePlay = { togglePlayback() },
-                        onSeek = { pos ->
-                            exoPlayer.seekTo(pos)
-                            clock.posMs = pos
-                            seekRevision++
-                        },
-                        onToggleDanmaku = { showDanmaku = !showDanmaku },
-                        onOpenDanmakuSettings = { showDanmakuSettings = true },
-                        onSelectSpeed = { spd ->
-                            playbackSpeed = spd
-                            speedBeforeLongPress = spd
-                            exoPlayer.playbackParameters = PlaybackParameters(spd)
-                        },
-                        onOpenComments = {
-                            selectedRootItem = null
-                            showVerticalComments = true
-                        }
-                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer { translationY = currentSwipeVisualOffsetPx }
+                    ) {
+                        PortraitPlayerOverlay(
+                            video = videoObj,
+                            ownerAvatarModel = ownerAvatarModel,
+                            qualityBadge = activePage?.qualityDesc?.ifBlank { videoObj?.qualityDesc.orEmpty() }
+                                ?: videoObj?.qualityDesc.orEmpty(),
+                            totalCachedComments = totalCachedComments,
+                            queueLabel = queueLabel,
+                            isPlaying = isPlaying,
+                            isLongPress2x = isLongPress2x,
+                            controlsVisible = controlsVisible,
+                            menuExpanded = portraitMenuExpanded,
+                            onMenuExpandedChange = { portraitMenuExpanded = it },
+                            clock = clock,
+                            playbackSpeed = playbackSpeed,
+                            playbackEndBehavior = settings.playbackEndBehavior,
+                            actionBarStyle = settings.portraitActionBarStyle,
+                            showDanmaku = showDanmaku,
+                            hasDanmaku = rawDanmakus.isNotEmpty(),
+                            onExitToStandard = {
+                                portraitMenuExpanded = false
+                                showVerticalComments = false
+                                viewMode = PlayerViewMode.STANDARD
+                                controlsVisible = true
+                            },
+                            onSwitchToLandscape = {
+                                portraitMenuExpanded = false
+                                showVerticalComments = false
+                                viewMode = PlayerViewMode.LANDSCAPE_FULL
+                                controlsVisible = true
+                            },
+                            onSelectEndBehavior = selectEndBehavior,
+                            onActionBarStyleChange = { style ->
+                                container.settingsStore.update { it.copy(portraitActionBarStyle = style) }
+                            },
+                            onTogglePlay = { togglePlayback() },
+                            onSeek = { pos ->
+                                exoPlayer.seekTo(pos)
+                                clock.posMs = pos
+                                seekRevision++
+                            },
+                            onToggleDanmaku = { showDanmaku = !showDanmaku },
+                            onOpenDanmakuSettings = { showDanmakuSettings = true },
+                            onSelectSpeed = { spd ->
+                                playbackSpeed = spd
+                                speedBeforeLongPress = spd
+                                exoPlayer.playbackParameters = PlaybackParameters(spd)
+                            },
+                            onOpenComments = {
+                                selectedRootItem = null
+                                showVerticalComments = true
+                            }
+                        )
+                    }
                 }
                 else -> {
                     Box(
@@ -1143,6 +1243,7 @@ fun PlayerScreen(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .then(if (isPortraitFull) Modifier.statusBarsPadding().padding(top = 12.dp) else Modifier.padding(top = 46.dp))
+                            .graphicsLayer { translationY = currentSwipeVisualOffsetPx }
                         .clip(RoundedCornerShape(16.dp))
                         .background(Color.Black.copy(alpha = 0.68f))
                         .border(0.8.dp, Color.White.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
@@ -1170,6 +1271,7 @@ fun PlayerScreen(
                 Box(
                     modifier = Modifier
                         .align(Alignment.Center)
+                        .graphicsLayer { translationY = currentSwipeVisualOffsetPx }
                         .clip(RoundedCornerShape(8.dp))
                         .background(Color.Black.copy(alpha = 0.72f))
                         .padding(horizontal = 16.dp, vertical = 10.dp)
