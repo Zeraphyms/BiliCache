@@ -102,6 +102,10 @@ import com.bilicache.app.util.FormatUtils
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+private val portraitActionIconSize = 30.dp
+private val portraitAvatarSize = 38.dp
+private val portraitDanmakuIconSize = 34.dp
+
 enum class PlayerViewMode {
     STANDARD,
     PORTRAIT_FULL,
@@ -836,25 +840,54 @@ fun PortraitPlayerOverlay(
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()
         ) {
-            if (actionBarStyle == PortraitActionBarStyle.BOTTOM) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .align(Alignment.BottomCenter)
-                        .navigationBarsPadding()
-                        .padding(start = 8.dp, end = 8.dp, bottom = 1.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
+            // AnimatedVisibility introduces its own layout parent. Keep a Box inside it
+            // so the action-bar BoxScope.align modifiers are honored at the correct bounds.
+            Box(modifier = Modifier.fillMaxSize()) {
+                if (actionBarStyle == PortraitActionBarStyle.BOTTOM) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(start = 8.dp, end = 8.dp, bottom = 1.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        PortraitThinSeekBar(
+                            clock = clock,
+                            isPlaying = isPlaying,
+                            showPlayToggle = false,
+                            onTogglePlay = onTogglePlay,
+                            onSeek = onSeek,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(Modifier.height(1.dp))
+                        PortraitBottomActionRow(
+                            avatarReq = avatarReq,
+                            ownerName = video?.ownerName,
+                            likeCount = video?.likeCount ?: 0L,
+                            commentCount = totalCachedComments,
+                            showDanmaku = showDanmaku,
+                            hasDanmaku = hasDanmaku,
+                            onAvatarClick = onExitToStandard,
+                            onLikeClick = onExitToStandard,
+                            onToggleDanmaku = onToggleDanmaku,
+                            onOpenComments = onOpenComments,
+                            onSwitchToLandscape = onSwitchToLandscape
+                        )
+                    }
+                } else {
                     PortraitThinSeekBar(
                         clock = clock,
                         isPlaying = isPlaying,
                         showPlayToggle = false,
                         onTogglePlay = onTogglePlay,
                         onSeek = onSeek,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
                     )
-                    Spacer(Modifier.height(1.dp))
-                    PortraitBottomActionRow(
+                    PortraitSideActionRail(
                         avatarReq = avatarReq,
                         ownerName = video?.ownerName,
                         likeCount = video?.likeCount ?: 0L,
@@ -868,31 +901,6 @@ fun PortraitPlayerOverlay(
                         onSwitchToLandscape = onSwitchToLandscape
                     )
                 }
-            } else {
-                PortraitThinSeekBar(
-                    clock = clock,
-                    isPlaying = isPlaying,
-                    showPlayToggle = false,
-                    onTogglePlay = onTogglePlay,
-                    onSeek = onSeek,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .align(Alignment.BottomCenter)
-                        .navigationBarsPadding()
-                )
-                PortraitSideActionRail(
-                    avatarReq = avatarReq,
-                    ownerName = video?.ownerName,
-                    likeCount = video?.likeCount ?: 0L,
-                    commentCount = totalCachedComments,
-                    showDanmaku = showDanmaku,
-                    hasDanmaku = hasDanmaku,
-                    onAvatarClick = onExitToStandard,
-                    onLikeClick = onExitToStandard,
-                    onToggleDanmaku = onToggleDanmaku,
-                    onOpenComments = onOpenComments,
-                    onSwitchToLandscape = onSwitchToLandscape
-                )
             }
         }
     }
@@ -964,7 +972,7 @@ private fun PortraitBottomActionRow(
         PortraitBottomActionItem(label = ownerName?.takeIf { it.isNotBlank() } ?: "UP主", onClick = onAvatarClick) {
             Box(
                 modifier = Modifier
-                    .size(38.dp)
+                    .size(portraitAvatarSize)
                     .clip(CircleShape)
                     .border(1.5.dp, Color.White, CircleShape)
                     .background(Color.DarkGray),
@@ -996,7 +1004,7 @@ private fun PortraitBottomActionRow(
                 imageVector = Icons.Outlined.ThumbUp,
                 contentDescription = "点赞数",
                 tint = Color.White,
-                modifier = Modifier.size(27.dp)
+                modifier = Modifier.size(portraitActionIconSize)
             )
         }
 
@@ -1020,7 +1028,7 @@ private fun PortraitBottomActionRow(
                 imageVector = Icons.Outlined.ChatBubbleOutline,
                 contentDescription = "评论区",
                 tint = Color.White,
-                modifier = Modifier.size(27.dp)
+                modifier = Modifier.size(portraitActionIconSize)
             )
         }
 
@@ -1048,18 +1056,18 @@ private fun BoxScope.PortraitSideActionRail(
         modifier = Modifier
             .align(Alignment.BottomEnd)
             .navigationBarsPadding()
-            .padding(end = 7.dp, bottom = 50.dp),
+            .padding(end = 0.dp, bottom = 50.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(7.dp)
     ) {
         PortraitBottomActionItem(
             label = ownerName?.takeIf { it.isNotBlank() } ?: "UP主",
             onClick = onAvatarClick,
-            modifier = Modifier.width(58.dp)
+            modifier = Modifier.width(60.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(38.dp)
+                    .size(portraitAvatarSize)
                     .clip(CircleShape)
                     .border(1.5.dp, Color.White, CircleShape)
                     .background(Color.DarkGray),
@@ -1085,13 +1093,13 @@ private fun BoxScope.PortraitSideActionRail(
         PortraitBottomActionItem(
             label = FormatUtils.formatCount(likeCount),
             onClick = onLikeClick,
-            modifier = Modifier.width(58.dp)
+            modifier = Modifier.width(60.dp)
         ) {
             Icon(
                 imageVector = Icons.Outlined.ThumbUp,
                 contentDescription = "点赞数",
                 tint = Color.White,
-                modifier = Modifier.size(27.dp)
+                modifier = Modifier.size(portraitActionIconSize)
             )
         }
         PortraitBottomActionItem(
@@ -1102,26 +1110,26 @@ private fun BoxScope.PortraitSideActionRail(
             },
             onClick = onToggleDanmaku,
             enabled = hasDanmaku,
-            modifier = Modifier.width(58.dp)
+            modifier = Modifier.width(60.dp)
         ) {
             BiliDanmakuIcon(active = showDanmaku && hasDanmaku)
         }
         PortraitBottomActionItem(
             label = if (commentCount > 0) FormatUtils.formatCount(commentCount) else "评论",
             onClick = onOpenComments,
-            modifier = Modifier.width(58.dp)
+            modifier = Modifier.width(60.dp)
         ) {
             Icon(
                 imageVector = Icons.Outlined.ChatBubbleOutline,
                 contentDescription = "评论区",
                 tint = Color.White,
-                modifier = Modifier.size(27.dp)
+                modifier = Modifier.size(portraitActionIconSize)
             )
         }
         PortraitBottomActionItem(
             label = "横屏",
             onClick = onSwitchToLandscape,
-            modifier = Modifier.width(58.dp)
+            modifier = Modifier.width(60.dp)
         ) {
             PortraitFullscreenCornersIcon()
         }
@@ -1163,7 +1171,7 @@ private fun PortraitBottomActionItem(
 
 @Composable
 private fun PortraitFullscreenCornersIcon() {
-    Canvas(modifier = Modifier.size(29.dp)) {
+    Canvas(modifier = Modifier.size(portraitActionIconSize)) {
         val stroke = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round)
         val inset = 4.dp.toPx()
         val arm = 8.dp.toPx()
@@ -1303,7 +1311,7 @@ private fun PortraitThinSeekBar(
 @Composable
 private fun BiliDanmakuIcon(active: Boolean) {
     Box(
-        modifier = Modifier.size(34.dp),
+        modifier = Modifier.size(portraitDanmakuIconSize),
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {

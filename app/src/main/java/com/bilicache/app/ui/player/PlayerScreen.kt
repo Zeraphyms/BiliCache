@@ -177,6 +177,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.abs
+import kotlin.math.roundToLong
 
 /**
  * Isolated playback clock holder so high-frequency timer updates NEVER recompose PlayerScreen
@@ -189,33 +190,43 @@ class PlaybackClockState {
 }
 
 /**
- * Extracts a local video's first decodable frame off the main thread.
+ * Extracts a local video's second decodable frame off the main thread.
+ * The first frame is skipped because some cached videos begin with a cover-like frame.
  * Cover art is intentionally not used as a fallback: a missing/unsupported frame
  * stays black until ExoPlayer renders the real video.
  */
 @Composable
-private fun rememberVideoFirstFrame(videoPath: String): Bitmap? {
-    var firstFrame by remember(videoPath) { mutableStateOf<Bitmap?>(null) }
+private fun rememberVideoSecondFrame(videoPath: String): Bitmap? {
+    var secondFrame by remember(videoPath) { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(videoPath) {
-        firstFrame = if (videoPath.isBlank()) {
+        secondFrame = if (videoPath.isBlank()) {
             null
         } else {
             withContext(Dispatchers.IO) {
-                extractVideoFirstFrame(videoPath)
+                extractVideoSecondFrame(videoPath)
             }
         }
     }
-    return firstFrame
+    return secondFrame
 }
 
-private fun extractVideoFirstFrame(videoPath: String): Bitmap? {
+private fun extractVideoSecondFrame(videoPath: String): Bitmap? {
     val file = File(videoPath)
     if (!file.isFile || file.length() <= 0L) return null
 
     return MediaMetadataRetriever().run {
         try {
             setDataSource(file.absolutePath)
-            getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            val frameRate = extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
+                ?.toFloatOrNull()
+                ?.takeIf { it.isFinite() && it > 0f }
+            val frameDurationUs = if (frameRate != null) {
+                (1_000_000f / frameRate).roundToLong()
+            } else {
+                33_333L
+            }
+            val secondFrameTimeUs = frameDurationUs.coerceIn(16_000L, 100_000L)
+            getFrameAtTime(secondFrameTimeUs, MediaMetadataRetriever.OPTION_CLOSEST)
         } catch (_: RuntimeException) {
             null
         } finally {
@@ -230,6 +241,8 @@ private enum class SwipeTransitionPhase {
     WAITING_FOR_FRAME,
     REVEALING
 }
+
+private const val SWIPE_TRANSITION_FRAME_MS = 40L
 
 @OptIn(UnstableApi::class)
 @Composable
@@ -418,6 +431,7 @@ fun PlayerScreen(
     var swipeCoverAlpha by remember { mutableFloatStateOf(1f) }
     var interactiveSwipeOffsetPx by remember { mutableFloatStateOf(0f) }
     var interactiveSwipeSettling by remember { mutableStateOf(false) }
+    var swipeStartSeekIssued by remember { mutableStateOf(false) }
     var playerHeightPx by remember { mutableIntStateOf(1) }
 
     val isPortraitFull = viewMode == PlayerViewMode.PORTRAIT_FULL
@@ -505,6 +519,7 @@ fun PlayerScreen(
         swipeCoverAlpha = 1f
         interactiveSwipeOffsetPx = 0f
         interactiveSwipeSettling = false
+        swipeStartSeekIssued = false
         swipeTransitionPhase = SwipeTransitionPhase.ENTERING
         showVerticalComments = false
         portraitMenuExpanded = false
@@ -616,6 +631,39 @@ fun PlayerScreen(
             swipeDirection = 0
             swipeProgress = 0f
             swipeCoverAlpha = 1f
+            swipeStartSeekIssued = false
+        }
+    }
+
+    fun revealSwipeTransitionAfterSecondFrame() {
+        if (
+            latestSwipeTransitionPhase != SwipeTransitionPhase.WAITING_FOR_FRAME ||
+            activeBvid != latestSwipeTargetBvid
+        ) return
+
+        if (!swipeStartSeekIssued) {
+            swipeStartSeekIssued = true
+            exoPlayer.seekTo(SWIPE_TRANSITION_FRAME_MS)
+        }
+
+        scope.launch {
+            repeat(30) {
+                if (
+                    swipeTransitionPhase != SwipeTransitionPhase.WAITING_FOR_FRAME ||
+                    activeBvid != swipeTargetBvid
+                ) return@launch
+                if (exoPlayer.currentPosition >= SWIPE_TRANSITION_FRAME_MS) {
+                    revealSwipeTransition()
+                    return@launch
+                }
+                delay(16L)
+            }
+            if (
+                swipeTransitionPhase == SwipeTransitionPhase.WAITING_FOR_FRAME &&
+                activeBvid == swipeTargetBvid
+            ) {
+                revealSwipeTransition()
+            }
         }
     }
 
@@ -649,7 +697,7 @@ fun PlayerScreen(
                     latestSwipeTransitionPhase == SwipeTransitionPhase.WAITING_FOR_FRAME &&
                     activeBvid == latestSwipeTargetBvid
                 ) {
-                    revealSwipeTransition()
+                    revealSwipeTransitionAfterSecondFrame()
                 }
                 if (playbackState == Player.STATE_ENDED) {
                     when (PortraitModeHelper.resolveOnEndedAction(latestEndBehavior, latestHasNextVideo)) {
@@ -679,7 +727,7 @@ fun PlayerScreen(
                     latestSwipeTransitionPhase == SwipeTransitionPhase.WAITING_FOR_FRAME &&
                     activeBvid == latestSwipeTargetBvid
                 ) {
-                    revealSwipeTransition()
+                    revealSwipeTransitionAfterSecondFrame()
                 }
             }
 
@@ -938,10 +986,10 @@ fun PlayerScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     if (videoObj != null) {
-                        val firstFrame = rememberVideoFirstFrame(videoObj.videoFilePath)
-                        if (firstFrame != null) {
+                        val secondFrame = rememberVideoSecondFrame(videoObj.videoFilePath)
+                        if (secondFrame != null) {
                             Image(
-                                bitmap = firstFrame.asImageBitmap(),
+                                bitmap = secondFrame.asImageBitmap(),
                                 contentDescription = null,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize()
@@ -997,10 +1045,10 @@ fun PlayerScreen(
                         .background(Color.Black)
                 ) {
                     if (transitionVideo != null) {
-                        val transitionFirstFrame = rememberVideoFirstFrame(transitionVideo.videoFilePath)
-                        if (transitionFirstFrame != null) {
+                        val transitionSecondFrame = rememberVideoSecondFrame(transitionVideo.videoFilePath)
+                        if (transitionSecondFrame != null) {
                             Image(
-                                bitmap = transitionFirstFrame.asImageBitmap(),
+                                bitmap = transitionSecondFrame.asImageBitmap(),
                                 contentDescription = null,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize()
