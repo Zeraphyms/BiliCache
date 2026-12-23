@@ -14,6 +14,11 @@ enum class PlaybackEndBehavior(val label: String, val shortLabel: String) {
     PAUSE("播完自动暂停", "暂停")
 }
 
+enum class PortraitActionBarStyle(val label: String) {
+    BOTTOM("底栏"),
+    SIDE("侧栏")
+}
+
 enum class DanmakuDensity(val label: String, val lineSpacing: Float, val maxVisible: Int) {
     SPARSE("稀疏", 1.48f, 24),
     NORMAL("适中", 1.24f, 50),
@@ -115,6 +120,7 @@ data class AppSettings(
     val safeThrottle: Boolean = true,
     val showDanmakuByDefault: Boolean = true,
     val autoVerticalModeForPortrait: Boolean = true,
+    val portraitActionBarStyle: PortraitActionBarStyle = PortraitActionBarStyle.BOTTOM,
     val playbackEndBehavior: PlaybackEndBehavior = PlaybackEndBehavior.LOOP,
     val danmakuConfig: DanmakuConfig = DanmakuConfig()
 )
@@ -147,6 +153,10 @@ class SettingsStore(context: Context) {
             blockedKeywords = prefs.getString("dm_blockedKeywords", "").orEmpty()
         )
         val endBehaviorStr = prefs.getString("playbackEndBehavior", null)
+        val actionBarStyleStr = prefs.getString(
+            "portraitActionBarStyle",
+            PortraitActionBarStyle.BOTTOM.name
+        ) ?: PortraitActionBarStyle.BOTTOM.name
         val endBehavior = if (endBehaviorStr != null) {
             runCatching { PlaybackEndBehavior.valueOf(endBehaviorStr) }.getOrDefault(PlaybackEndBehavior.LOOP)
         } else if (prefs.getBoolean("autoReplay", true)) {
@@ -173,6 +183,9 @@ class SettingsStore(context: Context) {
             safeThrottle = prefs.getBoolean("safeThrottle", true),
             showDanmakuByDefault = prefs.getBoolean("showDanmakuByDefault", true),
             autoVerticalModeForPortrait = prefs.getBoolean("autoVerticalModeForPortrait", true),
+            portraitActionBarStyle = runCatching {
+                PortraitActionBarStyle.valueOf(actionBarStyleStr)
+            }.getOrDefault(PortraitActionBarStyle.BOTTOM),
             playbackEndBehavior = endBehavior,
             danmakuConfig = dmConfig
         )
@@ -198,6 +211,7 @@ class SettingsStore(context: Context) {
             .putBoolean("safeThrottle", next.safeThrottle)
             .putBoolean("showDanmakuByDefault", next.showDanmakuByDefault)
             .putBoolean("autoVerticalModeForPortrait", next.autoVerticalModeForPortrait)
+            .putString("portraitActionBarStyle", next.portraitActionBarStyle.name)
             .putString("playbackEndBehavior", next.playbackEndBehavior.name)
             .putBoolean("autoReplay", next.playbackEndBehavior == PlaybackEndBehavior.LOOP)
             .putInt("dm_areaPercent", dm.areaPercent)

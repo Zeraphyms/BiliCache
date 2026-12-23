@@ -85,6 +85,7 @@ import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.bilicache.app.AppContainer
 import com.bilicache.app.data.api.BiliCookieStore
+import com.bilicache.app.data.cache.PortraitActionBarStyle
 import com.bilicache.app.data.cache.PlaybackEndBehavior
 import com.bilicache.app.data.cache.ThemeMode
 import com.bilicache.app.data.model.BiliUserInfo
@@ -345,6 +346,22 @@ fun ProfileScreen(container: AppContainer) {
                 }
                 SettingSwitch("竖屏视频自动进入竖屏播放模式", settings.autoVerticalModeForPortrait) { v ->
                     container.settingsStore.update { it.copy(autoVerticalModeForPortrait = v) }
+                }
+                Text("竖屏播放操作栏", fontSize = 13.sp, modifier = Modifier.padding(top = 2.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    PortraitActionBarStyle.entries.forEach { style ->
+                        FilterChip(
+                            selected = settings.portraitActionBarStyle == style,
+                            onClick = {
+                                container.settingsStore.update { it.copy(portraitActionBarStyle = style) }
+                            },
+                            label = { Text(style.label, fontSize = 11.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                selectedLabelColor = BiliPink
+                            )
+                        )
+                    }
                 }
                 Text("视频播完后行为", fontSize = 13.sp, modifier = Modifier.padding(top = 2.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {

@@ -378,6 +378,7 @@ fun PlayerScreen(
 
     val isPortraitFull = viewMode == PlayerViewMode.PORTRAIT_FULL
     val isLandscapeFull = viewMode == PlayerViewMode.LANDSCAPE_FULL
+    val gestureTopExclusion = 72.dp
     val latestEndBehavior by rememberUpdatedState(settings.playbackEndBehavior)
     val curQueueIdx = remember(playableBvids, activeBvid) { playableBvids.indexOf(activeBvid) }
     val hasPrevVideo = curQueueIdx > 0
@@ -734,31 +735,6 @@ fun PlayerScreen(
         }
     }
 
-    val triggerExportCurrentPage: () -> Unit = {
-        val v = videoObj
-        if (v != null) {
-            val vPath = activePage?.videoFilePath?.ifBlank { v.videoFilePath } ?: v.videoFilePath
-            val aPath = activePage?.audioFilePath?.ifBlank { v.audioFilePath } ?: v.audioFilePath
-            if (vPath.isBlank() || !File(vPath).exists()) {
-                Toast.makeText(context, "当前分P尚未缓存完本地视频文件", Toast.LENGTH_SHORT).show()
-            } else {
-                val isMulti = pages.size > 1
-                mp4ExportController.exportSource(
-                    Mp4ExportSource(
-                        bvid = v.bvid,
-                        title = v.title,
-                        page = if (isMulti) activePage?.page else null,
-                        partTitle = if (isMulti) activePage?.partTitle else null,
-                        partLabel = if (isMulti && activePage != null) "P${activePage.page} ${activePage.partTitle}" else null,
-                        videoFilePath = vPath,
-                        audioFilePath = aPath.takeIf { it.isNotBlank() && File(it).exists() }.orEmpty(),
-                        durationSec = activePage?.durationSec?.takeIf { it > 0 } ?: v.durationSec
-                    )
-                )
-            }
-        }
-    }
-
     val startLongPress2x: () -> Unit = {
         if (!isLongPress2x) {
             speedBeforeLongPress = playbackSpeed
@@ -963,6 +939,7 @@ fun PlayerScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
+                            .padding(top = gestureTopExclusion)
                             .videoTransformPointerInput(
                                 enabled = true,
                                 getState = { transformState },
@@ -1015,6 +992,7 @@ fun PlayerScreen(
                         clock = clock,
                         playbackSpeed = playbackSpeed,
                         playbackEndBehavior = settings.playbackEndBehavior,
+                        actionBarStyle = settings.portraitActionBarStyle,
                         showDanmaku = showDanmaku,
                         hasDanmaku = rawDanmakus.isNotEmpty(),
                         onExitToStandard = {
@@ -1030,6 +1008,9 @@ fun PlayerScreen(
                             controlsVisible = true
                         },
                         onSelectEndBehavior = selectEndBehavior,
+                        onActionBarStyleChange = { style ->
+                            container.settingsStore.update { it.copy(portraitActionBarStyle = style) }
+                        },
                         onTogglePlay = { togglePlayback() },
                         onSeek = { pos ->
                             exoPlayer.seekTo(pos)
@@ -1046,14 +1027,14 @@ fun PlayerScreen(
                         onOpenComments = {
                             selectedRootItem = null
                             showVerticalComments = true
-                        },
-                        onExportMp4 = triggerExportCurrentPage
+                        }
                     )
                 }
                 else -> {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
+                            .padding(top = gestureTopExclusion)
                             .videoTransformPointerInput(
                                 enabled = true,
                                 getState = { transformState },
@@ -1067,10 +1048,15 @@ fun PlayerScreen(
                             activity = activity,
                             exoPlayer = exoPlayer,
                             clock = clock,
+                            isLandscapeFullscreen = isLandscapeFull,
                             isTransforming = isTransformingVideo,
                              onSingleTap = {
-                                 togglePlayback()
-                                 controlsVisible = true
+                                 if (isLandscapeFull) {
+                                     controlsVisible = !controlsVisible
+                                 } else {
+                                     togglePlayback()
+                                     controlsVisible = true
+                                 }
                              },
                             onTogglePlay = { togglePlayback() },
                             onSeekTo = { pos ->
@@ -1464,6 +1450,7 @@ private fun PlayerGestureLayer(
     activity: Activity?,
     exoPlayer: ExoPlayer,
     clock: PlaybackClockState,
+    isLandscapeFullscreen: Boolean,
     isTransforming: Boolean,
     onSingleTap: () -> Unit,
     onTogglePlay: () -> Unit,
@@ -1482,6 +1469,7 @@ private fun PlayerGestureLayer(
     val latestOnSpeedEnd by rememberUpdatedState(onLongPressSpeedEnd)
     val latestOnHudUpdate by rememberUpdatedState(onHudUpdate)
     val latestOnTransientHudUpdate by rememberUpdatedState(onTransientHudUpdate)
+    val latestIsLandscapeFullscreen by rememberUpdatedState(isLandscapeFullscreen)
     val latestIsTransforming by rememberUpdatedState(isTransforming)
 
     var dragMode by remember { mutableIntStateOf(0) } // 0=none, 1=seek, 2=brightness, 3=volume
@@ -1527,6 +1515,7 @@ private fun PlayerGestureLayer(
                                 latestOnSeekTo(next)
                                 latestOnTransientHudUpdate("快进 10s · ${FormatUtils.formatDurationMs(next)}")
                             }
+                            latestIsLandscapeFullscreen -> latestOnTogglePlay()
                             else -> Unit
                         }
                     }

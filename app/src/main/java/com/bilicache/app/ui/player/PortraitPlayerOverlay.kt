@@ -9,6 +9,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -18,6 +19,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -41,14 +43,12 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.MovieCreation
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PauseCircleOutline
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.SkipNext
-import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.ThumbUp
@@ -69,10 +69,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -90,6 +94,7 @@ import androidx.compose.ui.unit.sp
 import androidx.media3.exoplayer.ExoPlayer
 import coil.compose.AsyncImage
 import com.bilicache.app.data.cache.PlaybackEndBehavior
+import com.bilicache.app.data.cache.PortraitActionBarStyle
 import com.bilicache.app.data.db.CachedVideoEntity
 import com.bilicache.app.ui.components.buildThumbRequest
 import com.bilicache.app.ui.theme.BiliPink
@@ -463,9 +468,9 @@ fun PortraitGestureLayer(
  * Bilibili Story-style vertical fullscreen HUD with upgrades:
  * - Entire top row collapsed into one clean expandable settings button at the top-right corner
  *   (houses mode switches, queue index, danmaku toggle & settings, speed, and playback-end behavior)
- * - Ergonomic right-side action rail (UP avatar, likes, open non-occluding comment drawer, export MP4, landscape)
+ * - Bottom action row (UP avatar, likes, danmaku, comments, landscape)
  * - Bottom-left expandable title & UP info with crisp drop shadow
- * - Permanent razor-thin bottom interactive progress bar with subtle play/pause toggle
+ * - Interactive progress bar above the bottom action row with a Bilibili TV-shaped thumb
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -483,18 +488,19 @@ fun PortraitPlayerOverlay(
     clock: PlaybackClockState,
     playbackSpeed: Float,
     playbackEndBehavior: PlaybackEndBehavior,
+    actionBarStyle: PortraitActionBarStyle,
     showDanmaku: Boolean,
     hasDanmaku: Boolean,
     onExitToStandard: () -> Unit,
     onSwitchToLandscape: () -> Unit,
     onSelectEndBehavior: (PlaybackEndBehavior) -> Unit,
+    onActionBarStyleChange: (PortraitActionBarStyle) -> Unit,
     onTogglePlay: () -> Unit,
     onSeek: (Long) -> Unit,
     onToggleDanmaku: () -> Unit,
     onOpenDanmakuSettings: () -> Unit,
     onSelectSpeed: (Float) -> Unit,
-    onOpenComments: () -> Unit,
-    onExportMp4: () -> Unit
+    onOpenComments: () -> Unit
 ) {
     val context = LocalContext.current
     var titleExpanded by remember(video?.bvid) { mutableStateOf(false) }
@@ -575,7 +581,7 @@ fun PortraitPlayerOverlay(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .navigationBarsPadding()
-                        .padding(start = 14.dp, end = 86.dp, bottom = 42.dp)
+                        .padding(start = 14.dp, end = 14.dp, bottom = 96.dp)
                         .clickable { titleExpanded = !titleExpanded },
                     verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
@@ -647,67 +653,6 @@ fun PortraitPlayerOverlay(
                     )
                 }
 
-                // Right-side Ergonomic Action Rail (one-handed thumb control!)
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .navigationBarsPadding()
-                        .padding(end = 10.dp, bottom = 42.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    // UP Avatar
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(CircleShape)
-                            .border(1.5.dp, Color.White, CircleShape)
-                            .background(Color.DarkGray)
-                            .clickable { onExitToStandard() },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (avatarReq != null) {
-                            AsyncImage(
-                                model = avatarReq,
-                                contentDescription = video?.ownerName,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        } else {
-                            Text(
-                                text = video?.ownerName?.take(1)?.ifBlank { "B" } ?: "B",
-                                color = Color.White,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 16.sp
-                            )
-                        }
-                    }
-
-                    RailActionButton(
-                        icon = Icons.Outlined.ThumbUp,
-                        label = FormatUtils.formatCount(video?.likeCount ?: 0L),
-                        onClick = onExitToStandard
-                    )
-
-                    RailActionButton(
-                        icon = Icons.Outlined.ChatBubbleOutline,
-                        label = if (totalCachedComments > 0) FormatUtils.formatCount(totalCachedComments) else "评论",
-                        tint = Color.White,
-                        onClick = onOpenComments
-                    )
-
-                    RailActionButton(
-                        icon = Icons.Default.MovieCreation,
-                        label = "导MP4",
-                        onClick = onExportMp4
-                    )
-
-                    RailActionButton(
-                        icon = Icons.Default.ScreenRotation,
-                        label = "横屏",
-                        onClick = onSwitchToLandscape
-                    )
-                }
             }
         }
 
@@ -779,6 +724,18 @@ fun PortraitPlayerOverlay(
                                 text = queueLabel,
                                 color = Color.White.copy(alpha = 0.65f),
                                 fontSize = 11.sp
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = Color.White.copy(alpha = 0.10f), thickness = 0.6.dp)
+                    Text("竖屏操作栏", color = Color.White.copy(alpha = 0.60f), fontSize = 11.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        PortraitActionBarStyle.entries.forEach { style ->
+                            GlassMenuChip(
+                                label = style.label,
+                                active = actionBarStyle == style,
+                                onClick = { onActionBarStyleChange(style) }
                             )
                         }
                     }
@@ -875,22 +832,64 @@ fun PortraitPlayerOverlay(
             }
         }
 
-        // Center play/pause icons intentionally removed so portrait video view stays completely unobstructed.
-        // Users can double-tap the center to play/pause, or tap the subtle bottom-left toggle beside the seek bar.
-        PortraitThinSeekBar(
-            clock = clock,
-            isPlaying = isPlaying,
-            showPlayToggle = controlsVisible || !isPlaying,
-            showDanmaku = showDanmaku,
-            hasDanmaku = hasDanmaku,
-            onTogglePlay = onTogglePlay,
-            onSeek = onSeek,
-            onToggleDanmaku = onToggleDanmaku,
-            modifier = Modifier
-                .fillMaxWidth()
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-        )
+        if (actionBarStyle == PortraitActionBarStyle.BOTTOM) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(start = 8.dp, end = 8.dp, bottom = 1.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                PortraitThinSeekBar(
+                    clock = clock,
+                    isPlaying = isPlaying,
+                    showPlayToggle = false,
+                    onTogglePlay = onTogglePlay,
+                    onSeek = onSeek,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(1.dp))
+                PortraitBottomActionRow(
+                    avatarReq = avatarReq,
+                    ownerName = video?.ownerName,
+                    likeCount = video?.likeCount ?: 0L,
+                    commentCount = totalCachedComments,
+                    showDanmaku = showDanmaku,
+                    hasDanmaku = hasDanmaku,
+                    onAvatarClick = onExitToStandard,
+                    onLikeClick = onExitToStandard,
+                    onToggleDanmaku = onToggleDanmaku,
+                    onOpenComments = onOpenComments,
+                    onSwitchToLandscape = onSwitchToLandscape
+                )
+            }
+        } else {
+            PortraitThinSeekBar(
+                clock = clock,
+                isPlaying = isPlaying,
+                showPlayToggle = false,
+                onTogglePlay = onTogglePlay,
+                onSeek = onSeek,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+            )
+            PortraitSideActionRail(
+                avatarReq = avatarReq,
+                ownerName = video?.ownerName,
+                likeCount = video?.likeCount ?: 0L,
+                commentCount = totalCachedComments,
+                showDanmaku = showDanmaku,
+                hasDanmaku = hasDanmaku,
+                onAvatarClick = onExitToStandard,
+                onLikeClick = onExitToStandard,
+                onToggleDanmaku = onToggleDanmaku,
+                onOpenComments = onOpenComments,
+                onSwitchToLandscape = onSwitchToLandscape
+            )
+        }
     }
 }
 
@@ -939,36 +938,234 @@ private fun GlassMenuChip(
 }
 
 @Composable
-private fun RailActionButton(
-    icon: ImageVector,
-    label: String,
-    tint: Color = Color.White,
-    onClick: () -> Unit
+private fun PortraitBottomActionRow(
+    avatarReq: Any?,
+    ownerName: String?,
+    likeCount: Long,
+    commentCount: Int,
+    showDanmaku: Boolean,
+    hasDanmaku: Boolean,
+    onAvatarClick: () -> Unit,
+    onLikeClick: () -> Unit,
+    onToggleDanmaku: () -> Unit,
+    onOpenComments: () -> Unit,
+    onSwitchToLandscape: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        PortraitBottomActionItem(label = ownerName?.takeIf { it.isNotBlank() } ?: "UP主", onClick = onAvatarClick) {
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .border(1.5.dp, Color.White, CircleShape)
+                    .background(Color.DarkGray),
+                contentAlignment = Alignment.Center
+            ) {
+                if (avatarReq != null) {
+                    AsyncImage(
+                        model = avatarReq,
+                        contentDescription = ownerName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Text(
+                        text = ownerName?.take(1)?.ifBlank { "B" } ?: "B",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
+                }
+            }
+        }
+
+        PortraitBottomActionItem(
+            label = FormatUtils.formatCount(likeCount),
+            onClick = onLikeClick
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.ThumbUp,
+                contentDescription = "点赞数",
+                tint = Color.White,
+                modifier = Modifier.size(27.dp)
+            )
+        }
+
+        PortraitBottomActionItem(
+            label = if (hasDanmaku) {
+                if (showDanmaku) "弹幕开" else "弹幕关"
+            } else {
+                "无弹幕"
+            },
+            onClick = onToggleDanmaku,
+            enabled = hasDanmaku
+        ) {
+            BiliDanmakuIcon(active = showDanmaku && hasDanmaku)
+        }
+
+        PortraitBottomActionItem(
+            label = if (commentCount > 0) FormatUtils.formatCount(commentCount) else "评论",
+            onClick = onOpenComments
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.ChatBubbleOutline,
+                contentDescription = "评论区",
+                tint = Color.White,
+                modifier = Modifier.size(27.dp)
+            )
+        }
+
+        PortraitBottomActionItem(label = "横屏", onClick = onSwitchToLandscape) {
+            PortraitFullscreenCornersIcon()
+        }
+    }
+}
+
+@Composable
+private fun BoxScope.PortraitSideActionRail(
+    avatarReq: Any?,
+    ownerName: String?,
+    likeCount: Long,
+    commentCount: Int,
+    showDanmaku: Boolean,
+    hasDanmaku: Boolean,
+    onAvatarClick: () -> Unit,
+    onLikeClick: () -> Unit,
+    onToggleDanmaku: () -> Unit,
+    onOpenComments: () -> Unit,
+    onSwitchToLandscape: () -> Unit
 ) {
     Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
-            .clip(RoundedCornerShape(10.dp))
-            .clickable { onClick() }
-            .padding(horizontal = 4.dp, vertical = 2.dp)
+            .align(Alignment.BottomEnd)
+            .navigationBarsPadding()
+            .padding(end = 7.dp, bottom = 50.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(7.dp)
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = tint,
-            modifier = Modifier.size(29.dp)
-        )
-        Spacer(Modifier.height(2.dp))
+        PortraitBottomActionItem(
+            label = ownerName?.takeIf { it.isNotBlank() } ?: "UP主",
+            onClick = onAvatarClick,
+            modifier = Modifier.width(58.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .border(1.5.dp, Color.White, CircleShape)
+                    .background(Color.DarkGray),
+                contentAlignment = Alignment.Center
+            ) {
+                if (avatarReq != null) {
+                    AsyncImage(
+                        model = avatarReq,
+                        contentDescription = ownerName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Text(
+                        text = ownerName?.take(1)?.ifBlank { "B" } ?: "B",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
+                }
+            }
+        }
+        PortraitBottomActionItem(
+            label = FormatUtils.formatCount(likeCount),
+            onClick = onLikeClick,
+            modifier = Modifier.width(58.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.ThumbUp,
+                contentDescription = "点赞数",
+                tint = Color.White,
+                modifier = Modifier.size(27.dp)
+            )
+        }
+        PortraitBottomActionItem(
+            label = if (hasDanmaku) {
+                if (showDanmaku) "弹幕开" else "弹幕关"
+            } else {
+                "无弹幕"
+            },
+            onClick = onToggleDanmaku,
+            enabled = hasDanmaku,
+            modifier = Modifier.width(58.dp)
+        ) {
+            BiliDanmakuIcon(active = showDanmaku && hasDanmaku)
+        }
+        PortraitBottomActionItem(
+            label = if (commentCount > 0) FormatUtils.formatCount(commentCount) else "评论",
+            onClick = onOpenComments,
+            modifier = Modifier.width(58.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.ChatBubbleOutline,
+                contentDescription = "评论区",
+                tint = Color.White,
+                modifier = Modifier.size(27.dp)
+            )
+        }
+        PortraitBottomActionItem(
+            label = "横屏",
+            onClick = onSwitchToLandscape,
+            modifier = Modifier.width(58.dp)
+        ) {
+            PortraitFullscreenCornersIcon()
+        }
+    }
+}
+
+@Composable
+private fun PortraitBottomActionItem(
+    label: String,
+    onClick: () -> Unit,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier.width(60.dp),
+    content: @Composable () -> Unit
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 1.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(1.dp)
+    ) {
+        Box(
+            modifier = Modifier.height(30.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            content()
+        }
         Text(
             text = label,
-            style = TextStyle(
-                color = Color.White,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Medium,
-                shadow = crispOverlayShadow
-            ),
-            maxLines = 1
+            color = Color.White.copy(alpha = if (enabled) 0.96f else 0.42f),
+            fontSize = 9.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            style = TextStyle(shadow = crispOverlayShadow)
         )
+    }
+}
+
+@Composable
+private fun PortraitFullscreenCornersIcon() {
+    Canvas(modifier = Modifier.size(29.dp)) {
+        val stroke = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round)
+        val inset = 4.dp.toPx()
+        val arm = 8.dp.toPx()
+        drawLine(Color.White, Offset(inset, inset + arm), Offset(inset, inset), stroke.width, stroke.cap)
+        drawLine(Color.White, Offset(inset, inset), Offset(inset + arm, inset), stroke.width, stroke.cap)
+        drawLine(Color.White, Offset(size.width - inset - arm, size.height - inset), Offset(size.width - inset, size.height - inset), stroke.width, stroke.cap)
+        drawLine(Color.White, Offset(size.width - inset, size.height - inset - arm), Offset(size.width - inset, size.height - inset), stroke.width, stroke.cap)
     }
 }
 
@@ -977,11 +1174,8 @@ private fun PortraitThinSeekBar(
     clock: PlaybackClockState,
     isPlaying: Boolean,
     showPlayToggle: Boolean,
-    showDanmaku: Boolean,
-    hasDanmaku: Boolean,
     onTogglePlay: () -> Unit,
     onSeek: (Long) -> Unit,
-    onToggleDanmaku: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var isDragging by remember { mutableStateOf(false) }
@@ -1000,7 +1194,7 @@ private fun PortraitThinSeekBar(
         if (isDragging) {
             Box(
                 modifier = Modifier
-                    .padding(bottom = 12.dp)
+                    .padding(bottom = 6.dp)
                     .clip(RoundedCornerShape(14.dp))
                     .background(Color.Black.copy(alpha = 0.72f))
                     .padding(horizontal = 14.dp, vertical = 6.dp)
@@ -1008,7 +1202,7 @@ private fun PortraitThinSeekBar(
                 Text(
                     text = "${FormatUtils.formatDurationMs(displayPosMs)} / ${FormatUtils.formatDurationMs(durMs)}",
                     color = Color.White,
-                    fontSize = 15.sp,
+                    fontSize = 14.sp,
                     fontWeight = FontWeight.Bold
                 )
             }
@@ -1038,7 +1232,7 @@ private fun PortraitThinSeekBar(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .height(28.dp)
+                    .height(22.dp)
                     .onSizeChanged { barWidthPx = it.width.coerceAtLeast(1) }
                     .pointerInput(durMs) {
                         detectTapGestures { offset ->
@@ -1082,63 +1276,99 @@ private fun PortraitThinSeekBar(
                     )
                 }
                 run {
-                    val thumbWidthDp = if (isDragging) 22.dp else 16.dp
-                    val thumbHeightDp = if (isDragging) 16.dp else 12.dp
-                    val thumbWidthPx = with(LocalDensity.current) { thumbWidthDp.toPx() }
-                    val thumbOffsetX = ((barWidthPx * displayFraction) - thumbWidthPx * 0.5f)
+                    val thumbSizeDp = if (isDragging) 25.dp else 21.dp
+                    val thumbSizePx = with(LocalDensity.current) { thumbSizeDp.toPx() }
+                    val thumbOffsetX = ((barWidthPx * displayFraction) - thumbSizePx * 0.5f)
                         .roundToInt()
-                        .coerceIn(0, (barWidthPx - thumbWidthPx.roundToInt()).coerceAtLeast(0))
+                        .coerceIn(0, (barWidthPx - thumbSizePx.roundToInt()).coerceAtLeast(0))
                     Box(
                         modifier = Modifier
+                            .align(Alignment.CenterStart)
                             .offset { IntOffset(thumbOffsetX, 0) }
-                            .size(width = thumbWidthDp, height = thumbHeightDp)
+                            .size(thumbSizeDp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Tv,
-                            contentDescription = "拖动进度",
-                            tint = if (isDragging) Color.White else BiliPink,
-                            modifier = Modifier.fillMaxSize()
-                        )
+                        BiliTvSeekThumb(active = isDragging)
                     }
                 }
-            }
-            if (hasDanmaku) {
-                BiliDanmakuToggle(
-                    enabled = true,
-                    active = showDanmaku,
-                    onClick = onToggleDanmaku
-                )
             }
         }
     }
 }
 
 @Composable
-private fun BiliDanmakuToggle(
-    enabled: Boolean,
-    active: Boolean,
-    onClick: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .clip(RoundedCornerShape(7.dp))
-            .background(if (active) BiliPink.copy(alpha = 0.88f) else Color.White.copy(alpha = 0.18f))
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 5.dp, vertical = 3.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(2.dp)
+private fun BiliDanmakuIcon(active: Boolean) {
+    Box(
+        modifier = Modifier.size(34.dp),
+        contentAlignment = Alignment.Center
     ) {
-        Icon(
-            imageVector = Icons.Default.Tv,
-            contentDescription = if (active) "关闭弹幕" else "打开弹幕",
-            tint = Color.White.copy(alpha = if (active) 1f else 0.75f),
-            modifier = Modifier.size(15.dp)
-        )
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val strokeWidth = 2.3.dp.toPx()
+            val left = 4.dp.toPx()
+            val top = 4.dp.toPx()
+            val width = size.width - 8.dp.toPx()
+            val height = size.height - 8.dp.toPx()
+            drawRoundRect(
+                color = Color.White.copy(alpha = if (active) 1f else 0.78f),
+                topLeft = Offset(left, top),
+                size = Size(width, height),
+                cornerRadius = CornerRadius(5.dp.toPx(), 5.dp.toPx()),
+                style = Stroke(width = strokeWidth)
+            )
+            drawLine(
+                color = Color.White.copy(alpha = if (active) 1f else 0.78f),
+                start = Offset(size.width * 0.33f, top),
+                end = Offset(size.width * 0.27f, 1.dp.toPx()),
+                strokeWidth = strokeWidth,
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color = Color.White.copy(alpha = if (active) 1f else 0.78f),
+                start = Offset(size.width * 0.67f, top),
+                end = Offset(size.width * 0.73f, 1.dp.toPx()),
+                strokeWidth = strokeWidth,
+                cap = StrokeCap.Round
+            )
+            if (active) {
+                val checkColor = BiliPink
+                drawLine(checkColor, Offset(size.width * 0.62f, size.height * 0.79f), Offset(size.width * 0.72f, size.height * 0.89f), strokeWidth * 1.2f, StrokeCap.Round)
+                drawLine(checkColor, Offset(size.width * 0.72f, size.height * 0.89f), Offset(size.width * 0.94f, size.height * 0.63f), strokeWidth * 1.2f, StrokeCap.Round)
+            }
+        }
         Text(
             text = "弹",
-            color = Color.White,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold
+            color = Color.White.copy(alpha = if (active) 1f else 0.78f),
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.offset(y = (-1).dp)
         )
+    }
+}
+
+@Composable
+private fun BiliTvSeekThumb(active: Boolean) {
+    Canvas(modifier = Modifier.fillMaxSize()) {
+        val outer = if (active) Color(0xFF352329) else Color(0xFF241E22)
+        val body = if (active) Color(0xFFE4E4E4) else Color(0xFFBDBDBD)
+        val detail = Color(0xFF39343A)
+        val inset = size.minDimension * 0.06f
+        drawRoundRect(
+            color = outer,
+            topLeft = Offset(inset, inset),
+            size = Size(size.width - inset * 2f, size.height - inset * 2f),
+            cornerRadius = CornerRadius(size.minDimension * 0.23f, size.minDimension * 0.23f)
+        )
+        val bodyInset = size.minDimension * 0.22f
+        drawRoundRect(
+            color = body,
+            topLeft = Offset(bodyInset, bodyInset * 1.15f),
+            size = Size(size.width - bodyInset * 2f, size.height - bodyInset * 2.15f),
+            cornerRadius = CornerRadius(size.minDimension * 0.13f, size.minDimension * 0.13f)
+        )
+        val eyeY = size.height * 0.53f
+        drawRoundRect(detail, Offset(size.width * 0.38f, eyeY), Size(size.minDimension * 0.10f, size.minDimension * 0.16f), CornerRadius(1.dp.toPx(), 1.dp.toPx()))
+        drawRoundRect(detail, Offset(size.width * 0.58f, eyeY), Size(size.minDimension * 0.10f, size.minDimension * 0.16f), CornerRadius(1.dp.toPx(), 1.dp.toPx()))
+        val antennaY = size.height * 0.13f
+        drawLine(detail, Offset(size.width * 0.45f, bodyInset * 1.15f), Offset(size.width * 0.38f, antennaY), 1.2.dp.toPx(), StrokeCap.Round)
+        drawLine(detail, Offset(size.width * 0.55f, bodyInset * 1.15f), Offset(size.width * 0.62f, antennaY), 1.2.dp.toPx(), StrokeCap.Round)
     }
 }
