@@ -145,6 +145,17 @@ class PortraitModeHelperTest {
     }
 
     @Test
+    fun `classifyDoubleTapZone keeps blue-line outer zones for seeking and center for controls`() {
+        assertEquals(PortraitDoubleTapZone.LEFT, PortraitModeHelper.classifyDoubleTapZone(0f))
+        assertEquals(PortraitDoubleTapZone.LEFT, PortraitModeHelper.classifyDoubleTapZone(0.149f))
+        assertEquals(PortraitDoubleTapZone.CENTER, PortraitModeHelper.classifyDoubleTapZone(0.15f))
+        assertEquals(PortraitDoubleTapZone.CENTER, PortraitModeHelper.classifyDoubleTapZone(0.5f))
+        assertEquals(PortraitDoubleTapZone.CENTER, PortraitModeHelper.classifyDoubleTapZone(0.85f))
+        assertEquals(PortraitDoubleTapZone.RIGHT, PortraitModeHelper.classifyDoubleTapZone(0.851f))
+        assertEquals(PortraitDoubleTapZone.RIGHT, PortraitModeHelper.classifyDoubleTapZone(1f))
+    }
+
+    @Test
     fun `resolveVerticalSwipeStep supports both distance threshold and quick short flicks`() {
         // Long drag UP -> next (+1)
         assertEquals(

@@ -3,7 +3,9 @@ package com.bilicache.app.ui.player
 import android.app.Activity
 import android.content.Context
 import android.content.pm.ActivityInfo
+import android.graphics.Bitmap
 import android.media.AudioManager
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.view.LayoutInflater
 import android.widget.Toast
@@ -18,6 +20,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -108,6 +111,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -182,6 +186,42 @@ import kotlin.math.abs
 class PlaybackClockState {
     var posMs by mutableLongStateOf(0L)
     var durationMs by mutableLongStateOf(1L)
+}
+
+/**
+ * Extracts a local video's first decodable frame off the main thread.
+ * Cover art is intentionally not used as a fallback: a missing/unsupported frame
+ * stays black until ExoPlayer renders the real video.
+ */
+@Composable
+private fun rememberVideoFirstFrame(videoPath: String): Bitmap? {
+    var firstFrame by remember(videoPath) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(videoPath) {
+        firstFrame = if (videoPath.isBlank()) {
+            null
+        } else {
+            withContext(Dispatchers.IO) {
+                extractVideoFirstFrame(videoPath)
+            }
+        }
+    }
+    return firstFrame
+}
+
+private fun extractVideoFirstFrame(videoPath: String): Bitmap? {
+    val file = File(videoPath)
+    if (!file.isFile || file.length() <= 0L) return null
+
+    return MediaMetadataRetriever().run {
+        try {
+            setDataSource(file.absolutePath)
+            getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        } catch (_: RuntimeException) {
+            null
+        } finally {
+            release()
+        }
+    }
 }
 
 private enum class SwipeTransitionPhase {
@@ -898,15 +938,15 @@ fun PlayerScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     if (videoObj != null) {
-                        val coverModel = remember(videoObj.coverLocalPath, videoObj.coverUrl) {
-                            resolveImageModel(videoObj.coverLocalPath, videoObj.coverUrl, container.mediaCacheManager)
+                        val firstFrame = rememberVideoFirstFrame(videoObj.videoFilePath)
+                        if (firstFrame != null) {
+                            Image(
+                                bitmap = firstFrame.asImageBitmap(),
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
                         }
-                        AsyncImage(
-                            model = coverModel,
-                            contentDescription = null,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
                     }
                     val isAudioOnlyPlaying = activeVideoPath.isBlank() &&
                         activeAudioPath.isNotBlank() &&
@@ -957,22 +997,15 @@ fun PlayerScreen(
                         .background(Color.Black)
                 ) {
                     if (transitionVideo != null) {
-                        val transitionCover = remember(
-                            transitionVideo.coverLocalPath,
-                            transitionVideo.coverUrl
-                        ) {
-                            resolveImageModel(
-                                transitionVideo.coverLocalPath,
-                                transitionVideo.coverUrl,
-                                container.mediaCacheManager
+                        val transitionFirstFrame = rememberVideoFirstFrame(transitionVideo.videoFilePath)
+                        if (transitionFirstFrame != null) {
+                            Image(
+                                bitmap = transitionFirstFrame.asImageBitmap(),
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
                             )
                         }
-                        AsyncImage(
-                            model = transitionCover,
-                            contentDescription = null,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
                     }
                     Box(
                         modifier = Modifier
@@ -1051,6 +1084,10 @@ fun PlayerScreen(
                             onSingleTap = {
                                 togglePlayback()
                                 controlsVisible = true
+                            },
+                            onCenterDoubleTap = {
+                                controlsVisible = !controlsVisible
+                                if (!controlsVisible) portraitMenuExpanded = false
                             },
                             onTogglePlay = { togglePlayback() },
                             onSeekTo = { pos ->

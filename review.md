@@ -23,6 +23,6 @@
 5. 替换 `Icons.Default.Sort` 与 `Icons.Default.Logout` 为 `Icons.AutoMirrored.Filled.*`，达成零编译警告。
 
 ## 自动化验证
-- JVM 单元测试 (`testDebugUnitTest`)：16/16 全部通过（WBI 签名、B 站链接/分享文案解析、富文本表情与时间戳分词、Deflate 弹幕 XML 解析、MockWebServer API 客户端测试）。
+- JVM 单元测试 (`testDebugUnitTest`)：17 个测试文件、81 个测试用例全部通过（WBI 签名、B 站链接/分享文案解析、富文本表情与时间戳分词、Deflate 弹幕 XML 解析、MockWebServer API 客户端测试、竖屏手势分区测试）。
 - Android Release Lint (`lintVitalRelease`)：0 错误。
 - APK 签名与清单校验 (`apksigner verify` + `aapt2 dump badging`)：通过，支持 Android 8.0+ (API 26–35)。

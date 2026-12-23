@@ -114,6 +114,12 @@ enum class OnEndedAction {
     PAUSE_AT_END
 }
 
+internal enum class PortraitDoubleTapZone {
+    LEFT,
+    CENTER,
+    RIGHT
+}
+
 internal object PortraitModeHelper {
 
     fun resolveOnEndedAction(
@@ -208,6 +214,19 @@ internal object PortraitModeHelper {
     }
 
     /**
+     * Keeps the double-tap zones aligned with the portrait drag zones shown to the user:
+     * the outer 15% on either side seeks, while the middle 70% toggles the HUD.
+     */
+    fun classifyDoubleTapZone(xFraction: Float): PortraitDoubleTapZone {
+        val x = xFraction.coerceIn(0f, 1f)
+        return when {
+            x < 0.15f -> PortraitDoubleTapZone.LEFT
+            x > 0.85f -> PortraitDoubleTapZone.RIGHT
+            else -> PortraitDoubleTapZone.CENTER
+        }
+    }
+
+    /**
      * Resolves a completed vertical swipe into:
      * - +1 (swiped UP -> next video)
      * - -1 (swiped DOWN -> previous video)
@@ -252,7 +271,7 @@ private val crispOverlayShadow = Shadow(
 /**
  * Enhanced touch gesture layer for portrait fullscreen mode:
  * - Single tap: toggle Story HUD / clean cinema mode
- * - Double tap: left -10s, right +10s, center play/pause/replay
+ * - Double tap: outer 15% left/right -10s/+10s, middle 70% toggles the HUD
  * - Long press anywhere: temporary 2.0x speed fast-forward (release restores previous speed!)
  * - Horizontal drag: precision seek with delta readout
  * - Vertical drag: outer 15% left = brightness, outer 15% right = volume,
@@ -268,6 +287,7 @@ fun PortraitGestureLayer(
     hasNextVideo: Boolean,
     isTransforming: Boolean,
     onSingleTap: () -> Unit,
+    onCenterDoubleTap: () -> Unit,
     onTogglePlay: () -> Unit,
     onSeekTo: (Long) -> Unit,
     onLongPressSpeedStart: () -> Unit,
@@ -285,6 +305,7 @@ fun PortraitGestureLayer(
     val boundaryHintPx = with(density) { 18.dp.toPx() }
 
     val latestOnSingleTap by rememberUpdatedState(onSingleTap)
+    val latestOnCenterDoubleTap by rememberUpdatedState(onCenterDoubleTap)
     val latestOnTogglePlay by rememberUpdatedState(onTogglePlay)
     val latestOnSeekTo by rememberUpdatedState(onSeekTo)
     val latestOnSpeedStart by rememberUpdatedState(onLongPressSpeedStart)
@@ -334,18 +355,18 @@ fun PortraitGestureLayer(
                         val w = size.width.toFloat().coerceAtLeast(1f)
                         val cur = exoPlayer.currentPosition.coerceAtLeast(0L)
                         val dur = exoPlayer.duration.coerceAtLeast(1L)
-                        when {
-                            offset.x < w * 0.28f -> {
+                        when (PortraitModeHelper.classifyDoubleTapZone(offset.x / w)) {
+                            PortraitDoubleTapZone.LEFT -> {
                                 val next = (cur - 10_000L).coerceAtLeast(0L)
                                 latestOnSeekTo(next)
                                 latestOnTransientHudUpdate("快退 10s · ${FormatUtils.formatDurationMs(next)}")
                             }
-                            offset.x > w * 0.72f -> {
+                            PortraitDoubleTapZone.RIGHT -> {
                                 val next = (cur + 10_000L).coerceAtMost(dur)
                                 latestOnSeekTo(next)
                                 latestOnTransientHudUpdate("快进 10s · ${FormatUtils.formatDurationMs(next)}")
                             }
-                            else -> Unit
+                            PortraitDoubleTapZone.CENTER -> latestOnCenterDoubleTap()
                         }
                     }
                 )
@@ -809,25 +830,57 @@ fun PortraitPlayerOverlay(
             }
         }
 
-        if (actionBarStyle == PortraitActionBarStyle.BOTTOM) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(start = 8.dp, end = 8.dp, bottom = 1.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
+        AnimatedVisibility(
+            visible = controlsVisible,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            if (actionBarStyle == PortraitActionBarStyle.BOTTOM) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(start = 8.dp, end = 8.dp, bottom = 1.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    PortraitThinSeekBar(
+                        clock = clock,
+                        isPlaying = isPlaying,
+                        showPlayToggle = false,
+                        onTogglePlay = onTogglePlay,
+                        onSeek = onSeek,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(1.dp))
+                    PortraitBottomActionRow(
+                        avatarReq = avatarReq,
+                        ownerName = video?.ownerName,
+                        likeCount = video?.likeCount ?: 0L,
+                        commentCount = totalCachedComments,
+                        showDanmaku = showDanmaku,
+                        hasDanmaku = hasDanmaku,
+                        onAvatarClick = onExitToStandard,
+                        onLikeClick = onExitToStandard,
+                        onToggleDanmaku = onToggleDanmaku,
+                        onOpenComments = onOpenComments,
+                        onSwitchToLandscape = onSwitchToLandscape
+                    )
+                }
+            } else {
                 PortraitThinSeekBar(
                     clock = clock,
                     isPlaying = isPlaying,
                     showPlayToggle = false,
                     onTogglePlay = onTogglePlay,
                     onSeek = onSeek,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
                 )
-                Spacer(Modifier.height(1.dp))
-                PortraitBottomActionRow(
+                PortraitSideActionRail(
                     avatarReq = avatarReq,
                     ownerName = video?.ownerName,
                     likeCount = video?.likeCount ?: 0L,
@@ -841,31 +894,6 @@ fun PortraitPlayerOverlay(
                     onSwitchToLandscape = onSwitchToLandscape
                 )
             }
-        } else {
-            PortraitThinSeekBar(
-                clock = clock,
-                isPlaying = isPlaying,
-                showPlayToggle = false,
-                onTogglePlay = onTogglePlay,
-                onSeek = onSeek,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-            )
-            PortraitSideActionRail(
-                avatarReq = avatarReq,
-                ownerName = video?.ownerName,
-                likeCount = video?.likeCount ?: 0L,
-                commentCount = totalCachedComments,
-                showDanmaku = showDanmaku,
-                hasDanmaku = hasDanmaku,
-                onAvatarClick = onExitToStandard,
-                onLikeClick = onExitToStandard,
-                onToggleDanmaku = onToggleDanmaku,
-                onOpenComments = onOpenComments,
-                onSwitchToLandscape = onSwitchToLandscape
-            )
         }
     }
 }
