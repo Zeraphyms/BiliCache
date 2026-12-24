@@ -177,7 +177,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.abs
-import kotlin.math.roundToLong
 
 /**
  * Isolated playback clock holder so high-frequency timer updates NEVER recompose PlayerScreen
@@ -190,49 +189,86 @@ class PlaybackClockState {
 }
 
 /**
- * Extracts a local video's second decodable frame off the main thread.
- * The first frame is skipped because some cached videos begin with a cover-like frame.
- * Cover art is intentionally not used as a fallback: a missing/unsupported frame
- * stays black until ExoPlayer renders the real video.
+ * Extracts a local video's first decodable frame off the main thread.
+ * Cover art is intentionally not used as a fallback. A missing or unsupported
+ * frame stays black until ExoPlayer renders the real video.
  */
 @Composable
-private fun rememberVideoSecondFrame(videoPath: String): Bitmap? {
-    var secondFrame by remember(videoPath) { mutableStateOf<Bitmap?>(null) }
+private fun rememberVideoFirstFrame(videoPath: String): Bitmap? {
+    var firstFrame by remember(videoPath) { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(videoPath) {
-        secondFrame = if (videoPath.isBlank()) {
+        firstFrame = if (videoPath.isBlank()) {
             null
         } else {
             withContext(Dispatchers.IO) {
-                extractVideoSecondFrame(videoPath)
+                extractVideoFirstFrame(videoPath)
             }
         }
     }
-    return secondFrame
+    return firstFrame
 }
 
-private fun extractVideoSecondFrame(videoPath: String): Bitmap? {
+private fun extractVideoFirstFrame(videoPath: String): Bitmap? {
     val file = File(videoPath)
     if (!file.isFile || file.length() <= 0L) return null
 
     return MediaMetadataRetriever().run {
         try {
             setDataSource(file.absolutePath)
-            val frameRate = extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
-                ?.toFloatOrNull()
-                ?.takeIf { it.isFinite() && it > 0f }
-            val frameDurationUs = if (frameRate != null) {
-                (1_000_000f / frameRate).roundToLong()
-            } else {
-                33_333L
-            }
-            val secondFrameTimeUs = frameDurationUs.coerceIn(16_000L, 100_000L)
-            getFrameAtTime(secondFrameTimeUs, MediaMetadataRetriever.OPTION_CLOSEST)
+            getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
         } catch (_: RuntimeException) {
             null
         } finally {
             release()
         }
     }
+}
+
+private data class VideoDimensions(
+    val width: Int,
+    val height: Int
+) {
+    val aspectRatio: Float
+        get() = width.toFloat() / height.toFloat()
+}
+
+/**
+ * Reads a local video's display dimensions before ExoPlayer prepares it.
+ * Rotation metadata is folded into the dimensions so portrait recordings do not
+ * briefly use the encoded landscape aspect ratio during a swipe handoff.
+ */
+private fun extractVideoDimensions(videoPath: String): VideoDimensions? {
+    val file = File(videoPath)
+    if (!file.isFile || file.length() <= 0L) return null
+
+    return MediaMetadataRetriever().run {
+        try {
+            setDataSource(file.absolutePath)
+            val rawWidth = extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
+                ?: return@run null
+            val rawHeight = extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
+                ?: return@run null
+            val rotation = extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                ?.toIntOrNull()
+                ?.let { ((it % 360) + 360) % 360 }
+                ?: 0
+            val rotated = rotation == 90 || rotation == 270
+            val width = if (rotated) rawHeight else rawWidth
+            val height = if (rotated) rawWidth else rawHeight
+            if (width <= 0 || height <= 0) null else VideoDimensions(width, height)
+        } catch (_: RuntimeException) {
+            null
+        } finally {
+            release()
+        }
+    }
+}
+
+private fun preconfigureVideoAspect(playerView: PlayerView?, dimensions: VideoDimensions?) {
+    if (playerView == null || dimensions == null) return
+    playerView
+        .findViewById<AspectRatioFrameLayout>(androidx.media3.ui.R.id.exo_content_frame)
+        ?.setAspectRatio(dimensions.aspectRatio)
 }
 
 private enum class SwipeTransitionPhase {
@@ -343,6 +379,27 @@ fun PlayerScreen(
         activePage?.danmakuFilePath?.ifBlank { videoObjRaw?.danmakuFilePath.orEmpty() } ?: videoObjRaw?.danmakuFilePath.orEmpty()
     }
 
+    // Read local video dimensions ahead of a swipe. Media3 learns the same
+    // information asynchronously, but waiting for that callback makes the
+    // first target frame use the outgoing video's aspect ratio for a moment.
+    var videoDimensionsByPath by remember { mutableStateOf<Map<String, VideoDimensions>>(emptyMap()) }
+    val dimensionPaths = remember(allLibraryVideos) {
+        allLibraryVideos
+            .map { it.videoFilePath }
+            .filter { it.isNotBlank() }
+            .distinct()
+    }
+    LaunchedEffect(dimensionPaths) {
+        val resolved = withContext(Dispatchers.IO) {
+            dimensionPaths.mapNotNull { path ->
+                extractVideoDimensions(path)?.let { path to it }
+            }.toMap()
+        }
+        if (resolved.isNotEmpty()) {
+            videoDimensionsByPath = videoDimensionsByPath + resolved
+        }
+    }
+
     // Danmaku parsed once off-thread; DanmakuOverlay dynamically schedules lanes for active viewport & settings
     var rawDanmakus by remember { mutableStateOf<List<DanmakuItem>>(emptyList()) }
     var showDanmaku by remember { mutableStateOf(settings.showDanmakuByDefault) }
@@ -363,6 +420,13 @@ fun PlayerScreen(
             playWhenReady = true
         }
     }
+    // Stable holder used by the swipe callbacks to prime Media3's content
+    // frame before the new media source is attached.
+    val playerViewHolder = remember { arrayOfNulls<PlayerView>(1) }
+
+    LaunchedEffect(activeVideoPath, videoDimensionsByPath[activeVideoPath]) {
+        preconfigureVideoAspect(playerViewHolder[0], videoDimensionsByPath[activeVideoPath])
+    }
 
     // Prepare local DASH (MergingMediaSource), single MP4, or standalone audio-only media source
     var restoredInitialPos by remember(activeBvid) { mutableStateOf(false) }
@@ -371,6 +435,7 @@ fun PlayerScreen(
         val hasVideo = activeVideoPath.isNotBlank() && File(activeVideoPath).exists()
         val hasAudio = activeAudioPath.isNotBlank() && File(activeAudioPath).exists()
         if (!hasVideo && !hasAudio) return@LaunchedEffect
+        preconfigureVideoAspect(playerViewHolder[0], videoDimensionsByPath[activeVideoPath])
         val dataSourceFactory = DefaultDataSource.Factory(context)
 
         val finalSource = when {
@@ -431,7 +496,10 @@ fun PlayerScreen(
     var swipeCoverAlpha by remember { mutableFloatStateOf(1f) }
     var interactiveSwipeOffsetPx by remember { mutableFloatStateOf(0f) }
     var interactiveSwipeSettling by remember { mutableStateOf(false) }
+    var swipePreparing by remember { mutableStateOf(false) }
     var swipeStartSeekIssued by remember { mutableStateOf(false) }
+    var swipeTargetVideoSizeReady by remember { mutableStateOf(false) }
+    var swipeRevealFallbackScheduled by remember { mutableStateOf(false) }
     var playerHeightPx by remember { mutableIntStateOf(1) }
 
     val isPortraitFull = viewMode == PlayerViewMode.PORTRAIT_FULL
@@ -444,7 +512,10 @@ fun PlayerScreen(
     val latestHasNextVideo by rememberUpdatedState(hasNextVideo)
     val latestSwipeTransitionPhase by rememberUpdatedState(swipeTransitionPhase)
     val latestSwipeTargetBvid by rememberUpdatedState(swipeTargetBvid)
-    val swipeCommitThresholdPx = (playerHeightPx.toFloat() * 0.22f).coerceIn(120f, 280f)
+    val latestSwipeTargetVideoSizeReady by rememberUpdatedState(swipeTargetVideoSizeReady)
+    // The middle 70% is reserved for video switching. Keep its commit distance
+    // short enough for a deliberate small swipe to register comfortably.
+    val swipeCommitThresholdPx = (playerHeightPx.toFloat() * 0.14f).coerceIn(72f, 180f)
     val currentSwipeVisualOffsetPx = when (swipeTransitionPhase) {
         SwipeTransitionPhase.IDLE -> interactiveSwipeOffsetPx
         SwipeTransitionPhase.ENTERING -> -swipeDirection * playerHeightPx * swipeProgress
@@ -500,9 +571,54 @@ fun PlayerScreen(
 
     var activeToast by remember { mutableStateOf<Toast?>(null) }
 
+    fun targetVideoPath(targetBvid: String): String? {
+        return allLibraryVideos
+            .firstOrNull { it.bvid == targetBvid }
+            ?.videoFilePath
+            ?.takeIf { it.isNotBlank() }
+    }
+
+    fun beginSwipeTransition(targetBvid: String, step: Int, initialProgress: Float) {
+        if (
+            swipeTransitionPhase != SwipeTransitionPhase.IDLE ||
+            interactiveSwipeSettling ||
+            swipePreparing
+        ) return
+
+        swipeTargetBvid = targetBvid
+        swipeDirection = if (step > 0) 1 else -1
+        swipeProgress = initialProgress.coerceIn(0f, 0.96f)
+        swipeCoverAlpha = 1f
+        interactiveSwipeOffsetPx = 0f
+        interactiveSwipeSettling = false
+        swipeStartSeekIssued = false
+        swipeRevealFallbackScheduled = false
+        val targetPath = targetVideoPath(targetBvid)
+        swipeTargetVideoSizeReady = targetPath == null || !File(targetPath).isFile
+        swipePreparing = true
+        showVerticalComments = false
+        portraitMenuExpanded = false
+        controlsVisible = true
+
+        scope.launch {
+            val dimensions = targetPath?.let { path ->
+                videoDimensionsByPath[path] ?: withContext(Dispatchers.IO) {
+                    extractVideoDimensions(path)
+                }?.also { resolved ->
+                    videoDimensionsByPath = videoDimensionsByPath + (path to resolved)
+                }
+            }
+            preconfigureVideoAspect(playerViewHolder[0], dimensions)
+            if (swipeTargetBvid == targetBvid && swipePreparing) {
+                swipePreparing = false
+                swipeTransitionPhase = SwipeTransitionPhase.ENTERING
+            }
+        }
+    }
+
     fun switchToNeighborVideo(step: Int) {
         val nextBvid = PortraitModeHelper.resolveNeighborBvid(playableBvids, activeBvid, step) ?: return
-        if (swipeTransitionPhase != SwipeTransitionPhase.IDLE) return
+        if (swipeTransitionPhase != SwipeTransitionPhase.IDLE || swipePreparing) return
         val outgoingBvid = activeBvid
         val outgoingPos = exoPlayer.currentPosition
         val outgoingCid = currentCid
@@ -513,17 +629,7 @@ fun PlayerScreen(
         }
         // Keep the outgoing frame visible while the next video enters from the swipe direction.
         // The active item is changed only after the visual handoff, so the player never flashes black.
-        swipeTargetBvid = nextBvid
-        swipeDirection = if (step > 0) 1 else -1
-        swipeProgress = 0f
-        swipeCoverAlpha = 1f
-        interactiveSwipeOffsetPx = 0f
-        interactiveSwipeSettling = false
-        swipeStartSeekIssued = false
-        swipeTransitionPhase = SwipeTransitionPhase.ENTERING
-        showVerticalComments = false
-        portraitMenuExpanded = false
-        controlsVisible = true
+        beginSwipeTransition(nextBvid, step, initialProgress = 0f)
     }
 
     fun settleInteractiveSwipeBack() {
@@ -531,6 +637,7 @@ fun PlayerScreen(
         if (abs(startOffset) < 0.5f) {
             interactiveSwipeOffsetPx = 0f
             interactiveSwipeSettling = false
+            swipePreparing = false
             swipeTargetBvid = null
             swipeDirection = 0
             return
@@ -549,13 +656,14 @@ fun PlayerScreen(
             }
             interactiveSwipeOffsetPx = 0f
             interactiveSwipeSettling = false
+            swipePreparing = false
             swipeTargetBvid = null
             swipeDirection = 0
         }
     }
 
     fun updateInteractiveSwipeDrag(totalDragY: Float) {
-        if (swipeTransitionPhase != SwipeTransitionPhase.IDLE || interactiveSwipeSettling) return
+        if (swipeTransitionPhase != SwipeTransitionPhase.IDLE || interactiveSwipeSettling || swipePreparing) return
         val height = playerHeightPx.toFloat().coerceAtLeast(1f)
         val step = if (totalDragY < 0f) +1 else -1
         val target = PortraitModeHelper.resolveNeighborBvid(playableBvids, activeBvid, step)
@@ -568,7 +676,7 @@ fun PlayerScreen(
     }
 
     fun finishInteractiveSwipe(totalDragY: Float) {
-        if (swipeTransitionPhase != SwipeTransitionPhase.IDLE || interactiveSwipeSettling) return
+        if (swipeTransitionPhase != SwipeTransitionPhase.IDLE || interactiveSwipeSettling || swipePreparing) return
         val step = when {
             abs(totalDragY) < swipeCommitThresholdPx -> 0
             totalDragY < 0f -> +1
@@ -578,17 +686,12 @@ fun PlayerScreen(
             PortraitModeHelper.resolveNeighborBvid(playableBvids, activeBvid, it)
         }
         if (step != 0 && target != null) {
-            swipeTargetBvid = target
-            swipeDirection = step
-            swipeProgress = (abs(interactiveSwipeOffsetPx) / playerHeightPx.toFloat().coerceAtLeast(1f))
-                .coerceIn(0f, 0.96f)
-            interactiveSwipeOffsetPx = 0f
-            interactiveSwipeSettling = false
-            swipeCoverAlpha = 1f
-            swipeTransitionPhase = SwipeTransitionPhase.ENTERING
-            showVerticalComments = false
-            portraitMenuExpanded = false
-            controlsVisible = true
+            beginSwipeTransition(
+                targetBvid = target,
+                step = step,
+                initialProgress = (abs(interactiveSwipeOffsetPx) / playerHeightPx.toFloat().coerceAtLeast(1f))
+                    .coerceIn(0f, 0.96f)
+            )
         } else {
             settleInteractiveSwipeBack()
         }
@@ -632,14 +735,35 @@ fun PlayerScreen(
             swipeProgress = 0f
             swipeCoverAlpha = 1f
             swipeStartSeekIssued = false
+            swipePreparing = false
+            swipeTargetVideoSizeReady = false
+            swipeRevealFallbackScheduled = false
         }
     }
 
-    fun revealSwipeTransitionAfterSecondFrame() {
+    fun revealSwipeTransitionAfterSecondFrame(sizeReadyOverride: Boolean? = null) {
+        val sizeReady = sizeReadyOverride ?: latestSwipeTargetVideoSizeReady
         if (
             latestSwipeTransitionPhase != SwipeTransitionPhase.WAITING_FOR_FRAME ||
             activeBvid != latestSwipeTargetBvid
         ) return
+
+        if (!sizeReady) {
+            if (!swipeRevealFallbackScheduled) {
+                swipeRevealFallbackScheduled = true
+                scope.launch {
+                    delay(500L)
+                    if (
+                        swipeTransitionPhase == SwipeTransitionPhase.WAITING_FOR_FRAME &&
+                        activeBvid == swipeTargetBvid
+                    ) {
+                        swipeTargetVideoSizeReady = true
+                        revealSwipeTransitionAfterSecondFrame(sizeReadyOverride = true)
+                    }
+                }
+            }
+            return
+        }
 
         if (!swipeStartSeekIssued) {
             swipeStartSeekIssued = true
@@ -647,6 +771,9 @@ fun PlayerScreen(
         }
 
         scope.launch {
+            // Give AspectRatioFrameLayout one frame to apply the target ratio
+            // before the cover starts fading away.
+            delay(16L)
             repeat(30) {
                 if (
                     swipeTransitionPhase != SwipeTransitionPhase.WAITING_FOR_FRAME ||
@@ -732,6 +859,14 @@ fun PlayerScreen(
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (
+                    latestSwipeTransitionPhase != SwipeTransitionPhase.IDLE &&
+                    activeBvid == latestSwipeTargetBvid &&
+                    videoSize.width > 0 &&
+                    videoSize.height > 0
+                ) {
+                    swipeTargetVideoSizeReady = true
+                }
                 if (autoModeAppliedBvid != activeBvid && videoSize.width > 0 && videoSize.height > 0) {
                     autoModeAppliedBvid = activeBvid
                     if (
@@ -742,6 +877,12 @@ fun PlayerScreen(
                         viewMode = PlayerViewMode.PORTRAIT_FULL
                         controlsVisible = true
                     }
+                }
+                if (
+                    latestSwipeTransitionPhase == SwipeTransitionPhase.WAITING_FOR_FRAME &&
+                    activeBvid == latestSwipeTargetBvid
+                ) {
+                    revealSwipeTransitionAfterSecondFrame(sizeReadyOverride = true)
                 }
             }
         }
@@ -959,14 +1100,18 @@ fun PlayerScreen(
                             resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                             setKeepContentOnPlayerReset(true)
                             keepScreenOn = true
+                            playerViewHolder[0] = this
+                            preconfigureVideoAspect(this, videoDimensionsByPath[activeVideoPath])
                         }
                     },
                     update = { view ->
+                        playerViewHolder[0] = view
                         if (view.player != exoPlayer) view.player = exoPlayer
                         if (view.resizeMode != AspectRatioFrameLayout.RESIZE_MODE_FIT) {
                             view.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                         }
                         view.setKeepContentOnPlayerReset(true)
+                        preconfigureVideoAspect(view, videoDimensionsByPath[activeVideoPath])
                     },
                     modifier = Modifier
                         .fillMaxSize()
@@ -986,12 +1131,12 @@ fun PlayerScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     if (videoObj != null) {
-                        val secondFrame = rememberVideoSecondFrame(videoObj.videoFilePath)
-                        if (secondFrame != null) {
+                        val firstFrame = rememberVideoFirstFrame(videoObj.videoFilePath)
+                        if (firstFrame != null) {
                             Image(
-                                bitmap = secondFrame.asImageBitmap(),
+                                bitmap = firstFrame.asImageBitmap(),
                                 contentDescription = null,
-                                contentScale = ContentScale.Crop,
+                                contentScale = ContentScale.Fit,
                                 modifier = Modifier.fillMaxSize()
                             )
                         }
@@ -1045,12 +1190,12 @@ fun PlayerScreen(
                         .background(Color.Black)
                 ) {
                     if (transitionVideo != null) {
-                        val transitionSecondFrame = rememberVideoSecondFrame(transitionVideo.videoFilePath)
-                        if (transitionSecondFrame != null) {
+                        val transitionFirstFrame = rememberVideoFirstFrame(transitionVideo.videoFilePath)
+                        if (transitionFirstFrame != null) {
                             Image(
-                                bitmap = transitionSecondFrame.asImageBitmap(),
+                                bitmap = transitionFirstFrame.asImageBitmap(),
                                 contentDescription = null,
-                                contentScale = ContentScale.Crop,
+                                contentScale = ContentScale.Fit,
                                 modifier = Modifier.fillMaxSize()
                             )
                         }
@@ -1682,7 +1827,11 @@ private fun PlayerGestureLayer(
                         }
                     },
                     onTap = { latestOnSingleTap() },
-                    onLongPress = {
+                    onLongPress = { offset ->
+                        val w = size.width.toFloat().coerceAtLeast(1f)
+                        if (!PortraitModeHelper.isLongPressSpeedZone(offset.x / w, sideBoundaryFraction = 0.28f)) {
+                            return@detectTapGestures
+                        }
                         longPressBoosted = true
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         latestOnSpeedStart()

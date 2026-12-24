@@ -156,6 +156,32 @@ class PortraitModeHelperTest {
     }
 
     @Test
+    fun `long press speed is enabled only in the existing outer side zones`() {
+        assertTrue(PortraitModeHelper.isLongPressSpeedZone(0f))
+        assertTrue(PortraitModeHelper.isLongPressSpeedZone(0.149f))
+        assertFalse(PortraitModeHelper.isLongPressSpeedZone(0.15f))
+        assertFalse(PortraitModeHelper.isLongPressSpeedZone(0.5f))
+        assertFalse(PortraitModeHelper.isLongPressSpeedZone(0.85f))
+        assertTrue(PortraitModeHelper.isLongPressSpeedZone(0.851f))
+        assertTrue(PortraitModeHelper.isLongPressSpeedZone(0.2f, sideBoundaryFraction = 0.28f))
+        assertFalse(PortraitModeHelper.isLongPressSpeedZone(0.5f, sideBoundaryFraction = 0.28f))
+    }
+
+    @Test
+    fun `center video swipe classification uses a lower touch slop`() {
+        assertEquals(
+            4,
+            PortraitModeHelper.classifyPortraitDrag(
+                totalDx = 0f,
+                totalDy = 9f,
+                touchSlopPx = 12f,
+                startXFrac = 0.5f,
+                canSwipeLibrary = true
+            )
+        )
+    }
+
+    @Test
     fun `resolveVerticalSwipeStep supports both distance threshold and quick short flicks`() {
         // Long drag UP -> next (+1)
         assertEquals(

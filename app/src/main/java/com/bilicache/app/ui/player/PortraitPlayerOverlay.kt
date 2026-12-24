@@ -207,11 +207,16 @@ internal object PortraitModeHelper {
     ): Int {
         val absX = abs(totalDx)
         val absY = abs(totalDy)
-        val threshold = touchSlopPx.coerceAtLeast(4f)
+        val centerZone = canSwipeLibrary && startXFrac in 0.15f..0.85f
+        val threshold = if (centerZone) {
+            (touchSlopPx * 0.7f).coerceAtLeast(3f)
+        } else {
+            touchSlopPx.coerceAtLeast(4f)
+        }
         if (absX < threshold && absY < threshold) return 0
         if (absX > absY * 1.15f) return 1
         return when {
-            canSwipeLibrary && startXFrac in 0.15f..0.85f -> 4
+            centerZone -> 4
             startXFrac < 0.5f -> 2
             else -> 3
         }
@@ -228,6 +233,12 @@ internal object PortraitModeHelper {
             x > 0.85f -> PortraitDoubleTapZone.RIGHT
             else -> PortraitDoubleTapZone.CENTER
         }
+    }
+
+    fun isLongPressSpeedZone(xFraction: Float, sideBoundaryFraction: Float = 0.15f): Boolean {
+        val x = xFraction.coerceIn(0f, 1f)
+        val boundary = sideBoundaryFraction.coerceIn(0.01f, 0.49f)
+        return x < boundary || x > 1f - boundary
     }
 
     /**
@@ -276,7 +287,8 @@ private val crispOverlayShadow = Shadow(
  * Enhanced touch gesture layer for portrait fullscreen mode:
  * - Single tap: toggle Story HUD / clean cinema mode
  * - Double tap: outer 15% left/right -10s/+10s, middle 70% toggles the HUD
- * - Long press anywhere: temporary 2.0x speed fast-forward (release restores previous speed!)
+ * - Long press on either outer side: temporary 2.0x speed fast-forward
+ *   (release restores previous speed!)
  * - Horizontal drag: precision seek with delta readout
  * - Vertical drag: outer 15% left = brightness, outer 15% right = volume,
  *   middle 70% swipe up/down (or quick flick!) = next/previous cached video in offline library!
@@ -350,7 +362,9 @@ fun PortraitGestureLayer(
                         }
                     },
                     onTap = { latestOnSingleTap() },
-                    onLongPress = {
+                    onLongPress = { offset ->
+                        val w = size.width.toFloat().coerceAtLeast(1f)
+                        if (!PortraitModeHelper.isLongPressSpeedZone(offset.x / w)) return@detectTapGestures
                         longPressBoosted = true
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         latestOnSpeedStart()
