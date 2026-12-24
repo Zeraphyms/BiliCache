@@ -3,6 +3,7 @@ package com.bilicache.app.ui.player
 import android.app.Activity
 import android.content.Context
 import android.media.AudioManager
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.expandVertically
@@ -309,7 +310,7 @@ fun PortraitGestureLayer(
     onLongPressSpeedStart: () -> Unit,
     onLongPressSpeedEnd: () -> Unit,
     onVerticalSwipeDrag: (totalDragY: Float) -> Unit,
-    onVerticalSwipeRelease: (totalDragY: Float) -> Unit,
+    onVerticalSwipeRelease: (totalDragY: Float, durationMs: Long) -> Unit,
     onVerticalSwipeCancel: () -> Unit,
     onHudUpdate: (String?) -> Unit,
     onTransientHudUpdate: (String) -> Unit
@@ -345,6 +346,7 @@ fun PortraitGestureLayer(
     var startBrightness by remember { mutableFloatStateOf(0.5f) }
     var startVolume by remember { mutableFloatStateOf(0.5f) }
     var longPressBoosted by remember { mutableStateOf(false) }
+    var dragStartUptimeMs by remember { mutableLongStateOf(0L) }
 
     Box(
         modifier = Modifier
@@ -396,6 +398,7 @@ fun PortraitGestureLayer(
                         dragStartX = startOffset.x
                         totalDragX = 0f
                         totalDragY = 0f
+                        dragStartUptimeMs = SystemClock.uptimeMillis()
                         seekStartMs = exoPlayer.currentPosition.coerceAtLeast(0L)
                         seekTargetMs = seekStartMs
                         val attrs = activity?.window?.attributes
@@ -459,7 +462,10 @@ fun PortraitGestureLayer(
                             when (dragMode) {
                                 1 -> latestOnSeekTo(seekTargetMs)
                                 4 -> {
-                                    latestOnVerticalSwipeRelease(totalDragY)
+                                    latestOnVerticalSwipeRelease(
+                                        totalDragY,
+                                        (SystemClock.uptimeMillis() - dragStartUptimeMs).coerceAtLeast(1L)
+                                    )
                                 }
                             }
                         }

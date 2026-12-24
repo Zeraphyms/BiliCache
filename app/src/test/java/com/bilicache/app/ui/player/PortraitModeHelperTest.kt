@@ -216,5 +216,18 @@ class PortraitModeHelperTest {
                 minFlickVelocityPxPerSec = 1260f
             )
         )
+
+        // The player uses this fast short-flick path when the drag distance
+        // is below the normal commit distance.
+        assertEquals(
+            +1,
+            PortraitModeHelper.resolveVerticalSwipeStep(
+                totalDragY = -60f,
+                durationMs = 70L,
+                swipeThresholdPx = 180f,
+                minFlickDistancePx = 56f,
+                minFlickVelocityPxPerSec = 800f
+            )
+        )
     }
 }

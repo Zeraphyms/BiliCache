@@ -177,6 +177,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.abs
+import kotlin.math.roundToLong
 
 /**
  * Isolated playback clock holder so high-frequency timer updates NEVER recompose PlayerScreen
@@ -189,33 +190,42 @@ class PlaybackClockState {
 }
 
 /**
- * Extracts a local video's first decodable frame off the main thread.
- * Cover art is intentionally not used as a fallback. A missing or unsupported
- * frame stays black until ExoPlayer renders the real video.
+ * Extracts the first useful content frame off the main thread. Cached videos
+ * can use timestamp zero for a cover-like keyframe, so sample one frame later
+ * while keeping the preview aligned with the beginning of playback.
  */
 @Composable
-private fun rememberVideoFirstFrame(videoPath: String): Bitmap? {
-    var firstFrame by remember(videoPath) { mutableStateOf<Bitmap?>(null) }
+private fun rememberVideoPreviewFrame(videoPath: String): Bitmap? {
+    var previewFrame by remember(videoPath) { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(videoPath) {
-        firstFrame = if (videoPath.isBlank()) {
+        previewFrame = if (videoPath.isBlank()) {
             null
         } else {
             withContext(Dispatchers.IO) {
-                extractVideoFirstFrame(videoPath)
+                extractVideoPreviewFrame(videoPath)
             }
         }
     }
-    return firstFrame
+    return previewFrame
 }
 
-private fun extractVideoFirstFrame(videoPath: String): Bitmap? {
+private fun extractVideoPreviewFrame(videoPath: String): Bitmap? {
     val file = File(videoPath)
     if (!file.isFile || file.length() <= 0L) return null
 
     return MediaMetadataRetriever().run {
         try {
             setDataSource(file.absolutePath)
-            getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            val frameRate = extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
+                ?.toFloatOrNull()
+                ?.takeIf { it.isFinite() && it > 0f }
+            val frameDurationUs = if (frameRate != null) {
+                (1_000_000f / frameRate).roundToLong()
+            } else {
+                33_333L
+            }
+            val firstContentFrameUs = frameDurationUs.coerceIn(16_000L, 100_000L)
+            getFrameAtTime(firstContentFrameUs, MediaMetadataRetriever.OPTION_CLOSEST)
         } catch (_: RuntimeException) {
             null
         } finally {
@@ -675,13 +685,15 @@ fun PlayerScreen(
         interactiveSwipeOffsetPx = (totalDragY * resistance).coerceIn(-height, height)
     }
 
-    fun finishInteractiveSwipe(totalDragY: Float) {
+    fun finishInteractiveSwipe(totalDragY: Float, durationMs: Long) {
         if (swipeTransitionPhase != SwipeTransitionPhase.IDLE || interactiveSwipeSettling || swipePreparing) return
-        val step = when {
-            abs(totalDragY) < swipeCommitThresholdPx -> 0
-            totalDragY < 0f -> +1
-            else -> -1
-        }
+        val step = PortraitModeHelper.resolveVerticalSwipeStep(
+            totalDragY = totalDragY,
+            durationMs = durationMs,
+            swipeThresholdPx = swipeCommitThresholdPx,
+            minFlickDistancePx = 56f,
+            minFlickVelocityPxPerSec = 800f
+        )
         val target = step.takeIf { it != 0 }?.let {
             PortraitModeHelper.resolveNeighborBvid(playableBvids, activeBvid, it)
         }
@@ -768,12 +780,14 @@ fun PlayerScreen(
         if (!swipeStartSeekIssued) {
             swipeStartSeekIssued = true
             exoPlayer.seekTo(SWIPE_TRANSITION_FRAME_MS)
+            exoPlayer.playWhenReady = true
+            exoPlayer.play()
         }
 
         scope.launch {
-            // Give AspectRatioFrameLayout one frame to apply the target ratio
-            // before the cover starts fading away.
-            delay(16L)
+            // Let the seek render at least a few display frames before the
+            // transition layer reveals the underlying PlayerView.
+            delay(48L)
             repeat(30) {
                 if (
                     swipeTransitionPhase != SwipeTransitionPhase.WAITING_FOR_FRAME ||
@@ -1131,10 +1145,10 @@ fun PlayerScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     if (videoObj != null) {
-                        val firstFrame = rememberVideoFirstFrame(videoObj.videoFilePath)
-                        if (firstFrame != null) {
+                        val previewFrame = rememberVideoPreviewFrame(videoObj.videoFilePath)
+                        if (previewFrame != null) {
                             Image(
-                                bitmap = firstFrame.asImageBitmap(),
+                                bitmap = previewFrame.asImageBitmap(),
                                 contentDescription = null,
                                 contentScale = ContentScale.Fit,
                                 modifier = Modifier.fillMaxSize()
@@ -1190,10 +1204,10 @@ fun PlayerScreen(
                         .background(Color.Black)
                 ) {
                     if (transitionVideo != null) {
-                        val transitionFirstFrame = rememberVideoFirstFrame(transitionVideo.videoFilePath)
-                        if (transitionFirstFrame != null) {
+                        val transitionPreviewFrame = rememberVideoPreviewFrame(transitionVideo.videoFilePath)
+                        if (transitionPreviewFrame != null) {
                             Image(
-                                bitmap = transitionFirstFrame.asImageBitmap(),
+                                bitmap = transitionPreviewFrame.asImageBitmap(),
                                 contentDescription = null,
                                 contentScale = ContentScale.Fit,
                                 modifier = Modifier.fillMaxSize()
@@ -1291,7 +1305,9 @@ fun PlayerScreen(
                             onLongPressSpeedStart = startLongPress2x,
                             onLongPressSpeedEnd = endLongPress2x,
                             onVerticalSwipeDrag = { totalDragY -> updateInteractiveSwipeDrag(totalDragY) },
-                            onVerticalSwipeRelease = { totalDragY -> finishInteractiveSwipe(totalDragY) },
+                            onVerticalSwipeRelease = { totalDragY, durationMs ->
+                                finishInteractiveSwipe(totalDragY, durationMs)
+                            },
                             onVerticalSwipeCancel = { settleInteractiveSwipeBack() },
                             onHudUpdate = { updateHud(it) },
                             onTransientHudUpdate = { showTransientHud(it) }
